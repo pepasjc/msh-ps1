@@ -37,6 +37,10 @@ Replacing the stock codec with our in-place R3000 **`DSM1`** decoder (`asm/msh_d
 3. **Verified Performance (Beetle PSX, Stock 2 MB Hardware)**:
    - Faster CD-ROM battle load times (`-0.65s` to `-0.82s` faster even with `+11,579` extra arcade tiles!).
    - Visually verified 100% pixel-perfect in live combat with zero glitches or slowdown.
+4. **EX Options, Built-in Achievements & Hidden Characters (`common/ex_ach/` + `asm/msh_port.c`)**:
+   - Press **`L2 + R2`** (or **`SELECT + L2`**) at any time for the zero-VRAM GP0 overlay.
+   - **Hidden Characters Unlocked (ON by default)**: Hold `SELECT` = **Dr. Doom**, `L1` = **Thanos**, `R1` = **Anita** on Character Select.
+   - Includes **Infinite Super** toggle, **FPS Meter**, and **18 Built-in Achievements** with live unlock popups & scrollable viewer.
 
 ## Building
 

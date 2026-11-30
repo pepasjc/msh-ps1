@@ -571,6 +571,52 @@ def main():
     exe[va2off(DEC_STOCK_VA) : va2off(DEC_STOCK_VA) + len(stk_code)] = stk_code
     struct.pack_into("<I", exe, va2off(DEC_BUF0_CALLER), 0x0C000000 | ((DEC_BUF0_VA & 0x0FFFFFFF) >> 2))
 
+    # Inject EX Options + Built-in Achievements + Hidden Chars (Dr. Doom / Thanos / Anita):
+    # - Part 1 (ex_ach .text, ~3.9 KB) stored in MSH.EXE zero cave 0x80077410, copied at MSH pc0 -> 0x801f4000 (clearing src)
+    # - Part 2 (psx_osd + msh_port + .rodata/.bss, ~3.5 KB) stored in SLUS_002.57 zero cave 0x801221a0,
+    #   copied at SLUS_002.57 pc0 -> 0x801f5000 (clearing src)
+    sys.path.insert(0, os.path.join(ROOT, "common", "ex_ach"))
+    import build_ex, json as _json
+    _mips = _json.load(open(os.path.join(ROOT, "local_paths.json")))["mips"]
+    ex_text_va = 0x801F4000
+    ex_data_va = 0x801F5000
+    tb, db, ex_entry, text_end, data_end = build_ex.build_ex_ach_split(
+        _mips + "gcc.exe", _mips + "ld.exe", _mips + "objcopy.exe", _mips + "nm.exe",
+        os.path.join(ROOT, "common", "ex_ach"),
+        os.path.join(ROOT, "asm", "msh_port.c"),
+        ex_text_va, ex_data_va, os.path.join(ROOT, "work"), tag="msh_ex",
+    )
+    assert len(tb) <= 0xFC0, f"msh_ex .text too big: {len(tb)}"
+    assert len(db) <= 0xFC0, f"msh_ex data too big: {len(db)}"
+    # Place tb in MSH.EXE 0x80077410 and stub at 0x80078400 (copies tb -> 0x801f4000 and clears 0x80077410)
+    m_src = 0x80077410
+    m_stub_va = 0x80078400
+    exe[va2off(m_src) : va2off(m_src) + len(tb)] = tb
+    orig_m_pc0, = struct.unpack_from("<I", exe, 0x10)
+    m_stub = build_ex.make_copy_stub(m_src, ex_text_va, len(tb), text_end, orig_m_pc0)
+    exe[va2off(m_stub_va) : va2off(m_stub_va) + len(m_stub)] = m_stub
+    struct.pack_into("<I", exe, 0x10, m_stub_va)
+    # Hook all 3 PutDispEnv callers in MSH.EXE -> jal ex_ach_putdispenv
+    for caller in (0x800119A0, 0x80011B24, 0x80011B2C):
+        old_w, = struct.unpack_from("<I", exe, va2off(caller))
+        assert old_w == (0x0C000000 | ((0x8005EE04 & 0x0FFFFFFF) >> 2)), f"unexpected @ 0x{caller:08x}: 0x{old_w:08x}"
+        struct.pack_into("<I", exe, va2off(caller), 0x0C000000 | ((ex_entry & 0x0FFFFFFF) >> 2))
+
+    # Patch SLUS_002.57 to copy db (0x801221a0) -> 0x801f5000 at boot before launching MSH.EXE!
+    boot_lba, boot_sz = fmap["SLUS_002.57"]
+    boot_exe = bytearray(d.read(boot_lba, boot_sz))
+    b_src = 0x801221A0
+    b_stub_va = 0x80123180
+    b_off = 0x800 + (b_src - 0x80100000)
+    assert all(x == 0 for x in boot_exe[b_off : b_off + len(db)])
+    boot_exe[b_off : b_off + len(db)] = db
+    orig_b_pc0, = struct.unpack_from("<I", boot_exe, 0x10)
+    b_stub = build_ex.make_copy_stub(b_src, ex_data_va, len(db), data_end, orig_b_pc0)
+    bs_off = 0x800 + (b_stub_va - 0x80100000)
+    assert all(x == 0 for x in boot_exe[bs_off : bs_off + len(b_stub)])
+    boot_exe[bs_off : bs_off + len(b_stub)] = b_stub
+    struct.pack_into("<I", boot_exe, 0x10, b_stub_va)
+
     os.makedirs(BUILD_DIR, exist_ok=True)
     out_bin = os.path.join(BUILD_DIR, "msh_restored.bin")
     out_cue = os.path.join(BUILD_DIR, "msh_restored.cue")
@@ -579,6 +625,7 @@ def main():
     open(out_cue, "w", encoding="utf-8").write(cue_txt)
 
     with open(out_bin, "r+b") as f:
+        psx_disc.write_file_sectors(f, boot_lba, bytes(boot_exe))
         psx_disc.write_file_sectors(f, exe_lba, bytes(exe))
         dir_updates = {}
         for fname, (lba, new_cdx) in cdx_updates.items():
