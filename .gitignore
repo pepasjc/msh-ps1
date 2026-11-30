@@ -1,0 +1,25 @@
+# Nothing that comes from a game disc or an arcade ROM belongs in this repo.
+# Disc images, extracted files, built images, re-encoded sprite files,
+# savestates, RAM dumps and screenshots all stay local.
+/disc/
+/build/
+/work/
+/release/
+
+# Arcade-derived data
+*.npy
+*.npz
+
+# Build products of MIPS sources
+*.o
+*.elf
+
+__pycache__/
+*.pyc
+
+# Machine-specific tool paths (see local_paths.example.json)
+/local_paths.json
+
+# Test screenshots
+tools/**/*.png
+common/**/*.png
