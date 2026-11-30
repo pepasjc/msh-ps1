@@ -28,17 +28,19 @@ import nsp_mid as XM
 from build_msh import (
     DISC_BIN, DISC_CUE, BUILD_DIR, T_ADDR,
     DEC_MAIN_VA, DEC_BUF0_VA, DEC_BUF0_CALLER, DEC_STOCK_VA,
-    decode_msh_tile, rebuild_cdx, assemble_msh_dsm,
+    decode_msh_tile, try_parse_s1_desc, decode_stock_sec3_entries,
+    rebuild_cdx, assemble_msh_dsm,
 )
 
 ARCADE_ZIP = r"Z:\ROMS\fbneo\msh.zip"
 CPS2_TILES_NPY = os.path.join(ROOT, "work", "cps2_tiles_ps1.npy")
 CDX_SLOT_MAX = 0x78C00 - 0x400  # 493,568 B (1 KB margin inside 0x78c00 stock slot!)
+MAX_FRAME_TILES = 196           # MSH buf1 (0x800898b0, 32 KB) holds 14x15 = 210 tiles max; keep 14-tile margin!
 
 NAMES = [
     "PL00 Spider-Man", "PL01 Capt.America", "PL02 Hulk", "PL03 Iron Man",
-    "PL04 Wolverine", "PL05 Psylocke", "PL06 Shuma-Gorath", "PL07 Magneto",
-    "PL08 Juggernaut", "PL09 Blackheart", "PL0A Thanos", "PL0B Dr. Doom",
+    "PL04 Wolverine", "PL05 Psylocke", "PL06 Blackheart", "PL07 Shuma-Gorath",
+    "PL08 Juggernaut", "PL09 Magneto", "PL0A Dr. Doom", "PL0B Thanos",
 ]
 # Verified per-character CPS2 64K GFX ROM bank (0..3)
 CPS2_BANKS = [2, 0, 2, 3, 3, 2, 0, 3, 2, 0, 0, 3]
@@ -76,8 +78,10 @@ def parse_cps2_spr(D: bytes, sp: int):
     return parts
 
 
-def parse_ps1_sec0_anims(s0: bytes):
-    """Parse all unique animation scripts in PS1 sec[0].
+def parse_ps1_sec0_anims(s0: bytes, s1: bytes, n_ent: int, entry_ntiles: list[int] | None = None):
+    """Parse all valid animation scripts in PS1 sec[0] matching MSH.EXE 0x80021168 byte-for-byte.
+    Keyframe 0 is ALWAYS 32 bytes (0x80021288: addiu v0, a2, 32); subsequent keyframes are
+    16-bit bitmask deltas (bits 15..0).
     Returns (min_anim, list of (min_grp, anim_off, end_off, [(kf_start, kf_end, sec1_u16_pos, dur_raw, sec1_hw), ...])).
     """
     g0, = struct.unpack_from("<H", s0, 0)
@@ -91,22 +95,36 @@ def parse_ps1_sec0_anims(s0: bytes):
         end_g = grp_offs[gi + 1] if gi + 1 < len(grp_offs) else min_anim
         for p in range(g, min(end_g, min_anim), 2):
             v, = struct.unpack_from("<H", s0, p)
-            if v != 0 and v < len(s0):
+            if v != 0 and (v & 1) == 0 and v < len(s0):
                 if v < min_anim:
                     min_anim = v
                 if v not in anim_min_grp:
                     anim_min_grp[v] = gi
 
     sorted_anims = sorted(anim_min_grp.keys())
+    valid_s1_cache: dict[int, bool] = {}
+
+    def is_valid_s1_hw(hw: int) -> bool:
+        if hw == 0:
+            return True
+        res = valid_s1_cache.get(hw)
+        if res is None:
+            res = try_parse_s1_desc(s1, hw * 2, n_ent, entry_ntiles) is not None
+            valid_s1_cache[hw] = res
+        return res
+
     results = []
     for idx, aoff in enumerate(sorted_anims):
         end_off = sorted_anims[idx + 1] if idx + 1 < len(sorted_anims) else len(s0)
-        if aoff + 34 > end_off:
+        if aoff + 32 > end_off:
             continue
         dur = struct.unpack_from("<H", s0, aoff + 2)[0]
         s1_off = struct.unpack_from("<H", s0, aoff + 4)[0]
-        kfs = [(aoff, aoff + 34, aoff + 4, dur, s1_off)]
-        p = aoff + 34
+        if not is_valid_s1_hw(s1_off):
+            continue
+        kfs = [(aoff, aoff + 32, aoff + 4, dur, s1_off)]
+        p = aoff + 32
+        ok = True
         while p + 2 <= end_off and not (dur & 0x8000):
             kf_start = p
             mask, = struct.unpack_from("<H", s0, p)
@@ -117,7 +135,7 @@ def parse_ps1_sec0_anims(s0: bytes):
             for bit in range(15, -1, -1):
                 if mask & (1 << bit):
                     if p + 2 > end_off:
-                        p = end_off + 1
+                        ok = False
                         break
                     val, = struct.unpack_from("<H", s0, p)
                     if bit == 14:
@@ -125,11 +143,15 @@ def parse_ps1_sec0_anims(s0: bytes):
                     elif bit == 13:
                         sec1_pos = p
                         s1_off = val
+                        if not is_valid_s1_hw(s1_off):
+                            ok = False
+                            break
                     p += 2
-            if p > end_off:
+            if not ok:
                 break
             kfs.append((kf_start, p, sec1_pos, dur, s1_off))
-        results.append((anim_min_grp[aoff], aoff, end_off, kfs))
+        if ok:
+            results.append((anim_min_grp[aoff], aoff, end_off, kfs))
     return min_anim, results
 
 
@@ -169,10 +191,10 @@ def parse_cps2_char_anims(D: bytes, lo: int, hi: int):
     return anims
 
 
-def encode_ps1_sec1_desc(parts, sec2_ids: list[int]) -> bytes:
+def encode_ps1_sec1_desc(parts, sec2_ids: list[int], aux: int = 0) -> bytes:
     n = len(parts)
     _, _, _, _, sz0, attr0, x0, y0 = parts[0]
-    out = bytearray(struct.pack("<HhhH", n, x0, y0, 0))
+    out = bytearray(struct.pack("<HhhH", n, x0, y0, aux & 0xFFFF))
     prev_id = sec2_ids[0]
     prev_attr = attr0
     prev_x, prev_y = x0, y0
@@ -182,6 +204,7 @@ def encode_ps1_sec1_desc(parts, sec2_ids: list[int]) -> bytes:
         dx, dy = x - prev_x, y - prev_y
         prev_x, prev_y = x, y
         if (dx == 0 and dy == 0) or not (-128 <= dx <= 127 and -128 <= dy <= 127):
+            assert (len(out) & 1) == 0, "sec[1] 16-bit dx/dy must be 2-byte aligned for MIPS lhu!"
             out += struct.pack("<BBhh", 0, 0, dx, dy)
         else:
             out += struct.pack("<bb", dx, dy)
@@ -211,72 +234,94 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray, cps2_lo: in
     s2 = blob[offs[2]:offs[3]]
     s3 = blob[offs[3]:offs[4]]
 
-    # 1. Decode existing stock sec[3] entries + build grid deduplication & first-tile lookup
-    n_ent_raw = len(s2) // 4
-    t2 = list(struct.unpack_from(f"<{n_ent_raw}I", s2, 0))
-    n_ent = n_ent_raw
-    while n_ent > 1 and t2[n_ent - 1] == 0:
-        n_ent -= 1
+    # 1. Decode existing stock sec[3] entries with EXACT per-column prev_row=0 resets!
+    entries, _e_dims = decode_stock_sec3_entries(bytes(s0), bytes(s1), s2, s3)
+    n_ent = len(entries)
+    entry_ntiles = [len(et) for et in entries]
 
-    entries: list[list[bytes]] = []
     grid_to_id: dict[tuple[bytes, ...], int] = {}
     stock_tile_set: set[bytes] = set()
-    e_first_tile: dict[int, bytes] = {}
-    for e in range(n_ent):
-        o0 = t2[e]
-        o1 = t2[e + 1] if e + 1 < n_ent else len(s3)
-        etiles = []
-        if o1 > o0:
-            prev = bytes(8); p = o0
-            while p + 2 <= o1:
-                if e == n_ent - 1 and all(x == 0 for x in s3[p:o1]):
-                    break
-                t, p, prev = decode_msh_tile(s3, p, prev)
-                etiles.append(t)
-                stock_tile_set.add(t)
-        entries.append(etiles)
+    for e, etiles in enumerate(entries):
         if etiles:
-            e_first_tile[e] = etiles[0]
+            for tb in etiles:
+                stock_tile_set.add(tb)
             key = tuple(etiles)
             if key not in grid_to_id:
                 grid_to_id[key] = e
 
-    # 2. Match every PS1 sec[1] sprite descriptor to its exact CPS2 sp via tile hash
-    min_anim, ps1_anims = parse_ps1_sec0_anims(bytes(s0))
+    # 2. Match every PS1 sec[1] sprite descriptor to its exact CPS2 sp using FULL multi-part verification!
+    min_anim, ps1_anims = parse_ps1_sec0_anims(bytes(s0), bytes(s1), n_ent, entry_ntiles)
     cps2_anims = parse_cps2_char_anims(D, cps2_lo, cps2_hi)
 
-    sig_to_sp: dict[tuple, int] = {}
+    def cps2_sp_grids(sp: int):
+        parts = parse_cps2_spr(D, sp)
+        if not parts:
+            return None
+        rev_parts = list(reversed(parts))
+        grids = []
+        for _, code, nx, ny, sz, attr, x, y in rev_parts:
+            g = []
+            for dx in range(nx):
+                for dy in range(ny):
+                    tid = (bank << 16) | ((code & ~0xF) + ((code + dx) & 0xF) + 0x10 * dy)
+                    if tid >= len(T):
+                        return None
+                    g.append(T[tid].tobytes())
+            grids.append((x, y, sz, attr, tuple(g)))
+        return rev_parts, grids
+
+    sig_to_sps: dict[tuple, list[int]] = {}
     sp_to_anim: dict[int, list[int]] = {}
+    sp_cache: dict[int, tuple] = {}
+    seen_sps: set[int] = set()
     for ai, seq in enumerate(cps2_anims):
         for _, sp, _, _ in seq:
             sp_to_anim.setdefault(sp, []).append(ai)
-            if sp not in sig_to_sp.values():
-                parts = parse_cps2_spr(D, sp)
-                if not parts:
-                    continue
-                _, code, nx, ny, sz, attr, x, y = parts[-1]
-                tid = (bank << 16) | code
-                if tid < len(T):
-                    sig_to_sp[(len(parts), x, y, T[tid].tobytes())] = sp
+            if sp in seen_sps:
+                continue
+            seen_sps.add(sp)
+            parts = parse_cps2_spr(D, sp)
+            if not parts:
+                continue
+            _, code, nx, ny, sz, attr, x, y = parts[-1]
+            tid = (bank << 16) | code
+            if tid < len(T):
+                sig_to_sps.setdefault((len(parts), x, y, T[tid].tobytes()), []).append(sp)
 
     all_s1 = set(s1_hw for _, _, _, kfs in ps1_anims for _, _, _, _, s1_hw in kfs if s1_hw > 0)
     s1_to_sp: dict[int, int] = {}
+    s1_aux: dict[int, int] = {}
     for s1_hw in all_s1:
-        bo = s1_hw * 2
-        if bo + 12 > len(s1):
+        parsed = try_parse_s1_desc(bytes(s1), s1_hw * 2, n_ent, entry_ntiles)
+        if parsed is None:
             continue
-        n_parts, x0, y0, aux, p0_id, p0_attr = struct.unpack_from("<HhhHHH", s1, bo)
-        ft = e_first_tile.get(p0_id)
-        if ft is not None:
-            sp = sig_to_sp.get((n_parts, x0, y0, ft))
-            if sp is not None:
+        _p_end, aux, ps1_parts = parsed
+        s1_aux[s1_hw] = aux
+        x0, y0, eid0, _sz0, _attr0 = ps1_parts[0]
+        if not entries[eid0]:
+            continue
+        cands = sig_to_sps.get((len(ps1_parts), x0, y0, entries[eid0][0]))
+        if not cands:
+            continue
+        # Verify ALL parts (x, y, sz, exact tiles) — zero hash collisions!
+        ps1_full = [(px, py, psz, tuple(entries[peid])) for px, py, peid, psz, _pattr in ps1_parts]
+        for sp in cands:
+            cg = sp_cache.get(sp)
+            if cg is None:
+                cg = cps2_sp_grids(sp)
+                sp_cache[sp] = cg
+            if cg is None:
+                continue
+            _rp, grids = cg
+            if len(grids) != len(ps1_full):
+                continue
+            if all((gx, gy, gsz, gt) == pf for (gx, gy, gsz, _ga, gt), pf in zip(grids, ps1_full)):
                 s1_to_sp[s1_hw] = sp
+                break
 
-    # 3. Align each PS1 anim to its exact CPS2 anim and collect:
-    #    (a) In-place reused-frame patches: ('patch', grp, sec1_pos, cps2_sp)
-    #    (b) Deleted visual-only frame insertions: ('insert', grp, insert_off, [(dur, cps2_sp), ...])
+    # 3. Align each PS1 anim to its exact CPS2 anim and collect in-place reused-frame patches:
+    #    (grp, sec1_pos, orig_s1_hw, cps2_sp)
     patch_ops = []
-    insert_ops = []
     matched_anims = 0
 
     for grp, aoff, end_off, kfs in ps1_anims:
@@ -293,9 +338,7 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray, cps2_lo: in
             continue
         matched_anims += 1
 
-        # Monotonic alignment of PS1 keyframes k -> CPS2 frame indices c_idx[k]
         L_p, L_c = len(kfs), len(cseq)
-        # First match exact sp occurrences greedily in order
         c_idx = [-1] * L_p
         cur_c = 0
         for k in range(L_p):
@@ -308,30 +351,25 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray, cps2_lo: in
                     cur_c = j + 1
                     break
 
-        # Case A: Same-length animation with reused sec1_hw in PS1 where CPS2 has distinct sp!
         if L_p == L_c:
             for k in range(L_p):
                 kf_s, kf_e, sec1_pos, dur_raw, s1_hw = kfs[k]
-                if sec1_pos < 0:
+                if sec1_pos < 0 or s1_hw == 0:
                     continue
                 sp_want = cseq[k][1]
                 sp_have = p_sps[k]
                 if sp_have is not None and sp_want != sp_have:
-                    patch_ops.append((grp, sec1_pos, sp_want))
+                    patch_ops.append((grp, sec1_pos, s1_hw, sp_want))
         else:
-            # Case B1: Reused/unmatched keyframe k inside a shorter PS1 animation (e.g. Spider-Man idle #4 & #9!)
-            # If c_idx[k] == -1 (reused earlier frame) and neighbors matched ci_prev < ci_next, restore in-place!
             for k in range(L_p):
                 if c_idx[k] >= 0:
                     continue
                 kf_s, kf_e, sec1_pos, dur_raw, s1_hw = kfs[k]
-                if sec1_pos < 0:
+                if sec1_pos < 0 or s1_hw == 0:
                     continue
-                # Find nearest matched neighbor before k
                 ci_prev = next((c_idx[m] for m in range(k - 1, -1, -1) if c_idx[m] >= 0), -1)
                 ci_next = next((c_idx[m] for m in range(k + 1, L_p) if c_idx[m] >= 0), L_c)
                 if ci_prev >= 0 and ci_prev + 1 < ci_next:
-                    # Pick the CPS2 frame in (ci_prev..ci_next) matching dur_raw & 0x7fff, else ci_prev + 1
                     cand_j = ci_prev + 1
                     for j in range(ci_prev + 1, ci_next):
                         if cseq[j][0] == (dur_raw & 0x7FFF) and cseq[j][1] != p_sps[k]:
@@ -339,44 +377,35 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray, cps2_lo: in
                             break
                     if cseq[cand_j][1] != p_sps[k]:
                         c_idx[k] = cand_j
-                        patch_ops.append((grp, sec1_pos, cseq[cand_j][1]))
+                        patch_ops.append((grp, sec1_pos, s1_hw, cseq[cand_j][1]))
 
-            # Case B2: Shorter PS1 animation — insert deleted visual-only frames between matched keyframes!
-            for k in range(L_p - 1):
-                ci0, ci1 = c_idx[k], c_idx[k + 1]
-                if ci0 >= 0 and ci1 > ci0 + 1 and (ci1 - ci0) <= 6:
-                    base_tail = cseq[ci0][3][:16]
-                    ins_frames = []
-                    all_visual = True
-                    for j in range(ci0 + 1, ci1):
-                        if cseq[j][3][:16] != base_tail:
-                            all_visual = False
-                            break
-                        ins_frames.append((cseq[j][0], cseq[j][1]))
-                    if all_visual and ins_frames:
-                        insert_ops.append((grp, kfs[k + 1][0], ins_frames))
-
-    # 4. Pack restorations by priority (patch_ops first, then insert_ops; lower group first!)
+    # 4. Pack restorations by priority (lower group first!), strictly validating every single frame!
     other_sz = len(blob) - (offs[4] - offs[1])
     est_s3_bytes = int(len(stock_tile_set) * 43 + 18500)
     if len(s1) & 1:
         s1.append(0)
 
-    sp_to_new_s1: dict[int, int] = {}
+    sp_aux_to_new_s1: dict[tuple[int, int], int] = {}
     new_tile_set = set(stock_tile_set)
     restored_slots = 0
     restored_inserts = 0
     restored_uniq_frames = 0
     restored_tiles = 0
+    skipped_oversize = 0
 
-    def try_add_sp(sp: int) -> int | None:
-        nonlocal est_s3_bytes, restored_uniq_frames, restored_tiles
-        if sp in sp_to_new_s1:
-            return sp_to_new_s1[sp]
+    def try_add_sp(sp: int, aux: int) -> int | None:
+        nonlocal est_s3_bytes, restored_uniq_frames, restored_tiles, skipped_oversize
+        key = (sp, aux)
+        if key in sp_aux_to_new_s1:
+            return sp_aux_to_new_s1[key]
         parts = parse_cps2_spr(D, sp)
-        if not parts:
+        if not parts or len(parts) > 80:
             return None
         rev_parts = list(reversed(parts))
+        total_tiles = sum(nx * ny for _, _, nx, ny, _, _, _, _ in rev_parts)
+        if total_tiles == 0 or total_tiles > MAX_FRAME_TILES:
+            skipped_oversize += 1
+            return None
         part_grids = []
         inc_tiles = []
         inc_entries = 0
@@ -396,11 +425,12 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray, cps2_lo: in
                     if tb not in new_tile_set:
                         inc_tiles.append(tb)
 
-        est_new_s1 = len(s1) + 8 + 4 * len(rev_parts) + 16
+        est_new_s1 = len(s1) + 8 + 8 * len(rev_parts) + 16
         est_new_s2 = (len(entries) + inc_entries + 4) * 4
         est_new_s3 = est_s3_bytes + len(inc_tiles) * 43 + inc_entries * 4
-        # Keep 10 KB margin for sec[0] growth + DSM1 exact size
-        if est_new_s1 >= 0x1FF00 or (other_sz + est_new_s1 + est_new_s2 + est_new_s3) > (CDX_SLOT_MAX - 10240):
+        # Keep sec[1] strictly < 0xFFE0 (s1_hw < 0x7FF0, fits signed/unsigned u16 & s1[0:2]!)
+        # and keep 12 KB margin inside stock 483 KB slot (for AF01 table + exact DSM1 size)!
+        if est_new_s1 >= 0xFFE0 or (other_sz + est_new_s1 + est_new_s2 + est_new_s3) > (CDX_SLOT_MAX - 12288):
             return None
 
         sec2_ids = []
@@ -415,60 +445,46 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray, cps2_lo: in
             new_tile_set.add(tb)
         est_s3_bytes += len(inc_tiles) * 43 + inc_entries * 4
         new_s1_hw = len(s1) // 2
-        s1.extend(encode_ps1_sec1_desc(rev_parts, sec2_ids))
-        sp_to_new_s1[sp] = new_s1_hw
+        desc_bytes = encode_ps1_sec1_desc(rev_parts, sec2_ids, aux=aux)
+        s1.extend(desc_bytes)
+        # Immediate round-trip validation of the emitted sec[1] descriptor!
+        chk = try_parse_s1_desc(bytes(s1), new_s1_hw * 2, len(entries))
+        assert chk is not None and len(chk[2]) == len(rev_parts), f"PL{ci:02X} invalid emitted sec[1] @ 0x{new_s1_hw:x}!"
+        sp_aux_to_new_s1[key] = new_s1_hw
         restored_uniq_frames += 1
         restored_tiles += len(inc_tiles)
         return new_s1_hw
 
-    # (a) Apply in-place patches first (0 bytes added to sec[0]!)
+    # Apply 100% offset-preserving in-place patches and record AF01 toggle table!
     patch_ops.sort(key=lambda x: (x[0], x[1]))
     seen_pos = set()
-    for grp, sec1_pos, sp in patch_ops:
+    af_records: list[tuple[int, int, int]] = []  # (sec0_pos, stock_s1_hw, arcade_s1_hw)
+    for grp, sec1_pos, orig_hw, sp in patch_ops:
         if sec1_pos in seen_pos:
             continue
-        hw = try_add_sp(sp)
-        if hw is not None:
+        assert struct.unpack_from("<H", s0, sec1_pos)[0] == orig_hw
+        hw = try_add_sp(sp, aux=s1_aux.get(orig_hw, 0))
+        if hw is not None and hw != orig_hw:
             struct.pack_into("<H", s0, sec1_pos, hw)
             seen_pos.add(sec1_pos)
+            af_records.append((sec1_pos, orig_hw, hw))
             restored_slots += 1
 
-    # (b) Note: inserting bytes into sec[0] shifts animation offsets referenced by CHROVL/*.BIN
-    #     and internal sec[0] sub-tables (causing walk/anim crashes on PL00/PL09), so we ONLY apply
-    #     100% offset-preserving in-place patches (a) above!
-    planned_inserts: dict[int, bytes] = {}
+    # Update sec[1] 16-bit size header s1[0:2]
+    assert len(s1) <= 0xFFFE, f"PL{ci:02X} sec[1] exceeded 64KB: {len(s1)}"
+    struct.pack_into("<H", s1, 0, len(s1))
 
-    # Rebuild sec[0] with insertions and shift all u16 anim pointers in sec[0][0..min_anim)!
-    if planned_inserts:
-        ins_list = sorted(planned_inserts.items())
-        # Build offset-shift helper: any old_off >= ins_off shifts by len(chunk)
-        def shift_off(old_o: int) -> int:
-            add = 0
-            for ioff, ch in ins_list:
-                if old_o >= ioff:
-                    add += len(ch)
-                else:
-                    break
-            return old_o + add
-
-        new_s0 = bytearray()
-        # Copy header [0..min_anim) shifting every anim pointer >= min_anim!
-        g0, = struct.unpack_from("<H", s0, 0)
-        new_s0 += s0[:g0]  # group table offsets (< min_anim) stay unchanged!
-        for p in range(g0, min_anim, 2):
-            v, = struct.unpack_from("<H", s0, p)
-            if v >= min_anim:
-                v = shift_off(v)
-            new_s0 += struct.pack("<H", v)
-
-        # Copy anim body [min_anim..len(s0)) splicing in planned_inserts!
-        prev_p = min_anim
-        for ioff, ch in ins_list:
-            new_s0 += s0[prev_p:ioff]
-            new_s0 += ch
-            prev_p = ioff
-        new_s0 += s0[prev_p:]
-        s0 = new_s0
+    # Append AF01 live Arcade Frames toggle table + 16-byte aligned footer right at end of sec[0]
+    # (sec[1] - 16 points directly to ['AF01', af_table_off, count, 0] in RAM!)
+    if len(s0) & 3:
+        s0 += bytes(4 - (len(s0) & 3))
+    af_table_off = len(s0)
+    for pos, stk_hw, arc_hw in af_records:
+        s0 += struct.pack("<HHH", pos, stk_hw, arc_hw)
+    if len(s0) & 15:
+        s0 += bytes(16 - (len(s0) & 15))
+    s0 += struct.pack("<4sIII", b"AF01", af_table_off, len(af_records), 0)
+    assert (len(s0) & 15) == 0
 
     # 5. Train DSM1 over ALL unique tiles (stock + restored!) and encode sec[2] + sec[3]
     u_tiles = list(new_tile_set)
@@ -486,6 +502,16 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray, cps2_lo: in
     new_s3 = bytearray(model_raw)
     if len(new_s3) & 3:
         new_s3 += bytes(4 - (len(new_s3) & 3))
+    # Verify EVERY unique tile stream round-trips bit-for-bit identical through DSM.ref_decode!
+    ver_mem = np.frombuffer(bytes(new_s3) + b"".join(u_streams) + b"\x00" * 16, np.uint8)
+    ver_out = np.zeros(256, np.uint8)
+    vp = len(new_s3)
+    for i, strm in enumerate(u_streams):
+        slen = strm[0]
+        DSM.ref_decode(ver_mem, vp + 1, 128, 0, ver_out)
+        assert ver_out[:128].tobytes() == u_tiles[i], f"PL{ci:02X} DSM1 tile {i} round-trip mismatch!"
+        vp += 1 + slen
+
     new_t2 = []
     for etiles in entries:
         new_t2.append(len(new_s3))
@@ -505,6 +531,7 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray, cps2_lo: in
         "restored_inserts": restored_inserts,
         "restored_frames": restored_uniq_frames,
         "restored_tiles": restored_tiles,
+        "skipped_oversize": skipped_oversize,
         "old_sz": len(blob),
         "new_sz": len(new_cdx),
     }
@@ -556,11 +583,13 @@ def main():
     exe[va2off(DEC_STOCK_VA) : va2off(DEC_STOCK_VA) + len(stk_code)] = stk_code
     struct.pack_into("<I", exe, va2off(DEC_BUF0_CALLER), 0x0C000000 | ((DEC_BUF0_VA & 0x0FFFFFFF) >> 2))
 
-    # Inject EX Options + Built-in Achievements + Hidden Chars (Dr. Doom / Thanos / Anita):
-    # - Part 1 (ex_ach .text, ~3.9 KB) stored in MSH.EXE zero cave 0x80077410, copied at MSH pc0 -> 0x8000c000 (clearing src)
-    # - Part 2 (psx_osd + msh_port + .rodata/.bss, ~4.2 KB) stored in SLUS_002.57 zero cave 0x801221a0,
-    #   copied at SLUS_002.57 pc0 -> 0x8000e800 (clearing src)
-    # (0x8000c000..0x8000dfff & 0x8000e800..0x8000ffff are unused below MSH.EXE 0x80010000, 100% untouched across all scenes!)
+    # Inject EX Options + Built-in Achievements + Visible Hidden Chars + Live Arcade Frames toggle:
+    # - .text (~6.8 KB -> 0x8000c000..0x8000da88) split across zero caves (all cleared back to 0 at boot):
+    #     chunk 1 (<= 4192 B): MSH.EXE 0x80077410 -> 0x8000c000
+    #     chunk 2 (<= 1040 B): MSH.EXE 0x80076ab8 -> 0x8000d060
+    #     chunk 3 (<= 2060 B): SLUS_002.57 0x8010fff4 -> 0x8000d470
+    # - .text2/.rodata/.data/.bss (~3.1 KB -> 0x8000e800..0x8000f440):
+    #     SLUS_002.57 0x801221a0 -> 0x8000e800 (BSS zeroed to data_end)
     sys.path.insert(0, os.path.join(ROOT, "common", "ex_ach"))
     import build_ex, json as _json
     _mips = _json.load(open(os.path.join(ROOT, "local_paths.json")))["mips"]
@@ -570,40 +599,69 @@ def main():
         _mips + "gcc.exe", _mips + "ld.exe", _mips + "objcopy.exe", _mips + "nm.exe",
         os.path.join(ROOT, "common", "ex_ach"),
         os.path.join(ROOT, "asm", "msh_port.c"),
-        ex_text_va, ex_data_va, os.path.join(ROOT, "work"), tag="msh_ex",
+        ex_text_va, ex_data_va, os.path.join(ROOT, "work"),
+        extra_defs=["EX_NATIVE_ACH"], tag="msh_ex",
     )
     assert text_end <= 0x8000DC00, f"msh_ex .text too big: 0x{text_end:08x}"
-    assert len(tb) <= 0x1060, f"msh_ex .text too big: {len(tb)}"
-    assert len(db) <= 0x1060, f"msh_ex data too big: {len(db)}"
+    assert len(tb) <= 4192 + 1040 + 2060, f"msh_ex .text exceeds caves: {len(tb)}"
+    assert len(db) <= 4192, f"msh_ex data too big: {len(db)}"
     assert data_end <= 0x8000FF80, f"msh_ex BSS overlaps MSH.EXE: 0x{data_end:08x}"
-    # Place tb in MSH.EXE 0x80077410 and stub at 0x80078c60 (copies tb -> 0x8000c000 and clears 0x80077410)
-    m_src = 0x80077410
-    m_stub_va = 0x80078C60
-    exe[va2off(m_src) : va2off(m_src) + len(tb)] = tb
+
+    # Pad tb to 4-byte multiple for word-copy stubs
+    if len(tb) & 3:
+        tb += bytes(4 - (len(tb) & 3))
+    c1 = tb[:4192]
+    c2 = tb[4192 : 4192 + 1040]
+    c3 = tb[4192 + 1040 :]
+
+    # Place c1 in MSH.EXE 0x80077410, c2 in MSH.EXE 0x80076ab8, chained stubs at 0x80078c60
+    m_src1, m_src2 = 0x80077410, 0x80076AB8
+    m_stub1_va, m_stub2_va = 0x80078C60, 0x80078CE0
+    assert all(x == 0 for x in exe[va2off(m_src1) : va2off(m_src1) + len(c1)])
+    exe[va2off(m_src1) : va2off(m_src1) + len(c1)] = c1
     orig_m_pc0, = struct.unpack_from("<I", exe, 0x10)
-    m_stub = build_ex.make_copy_stub(m_src, ex_text_va, len(tb), text_end, orig_m_pc0)
-    exe[va2off(m_stub_va) : va2off(m_stub_va) + len(m_stub)] = m_stub
-    struct.pack_into("<I", exe, 0x10, m_stub_va)
+    if c2:
+        assert all(x == 0 for x in exe[va2off(m_src2) : va2off(m_src2) + len(c2)])
+        exe[va2off(m_src2) : va2off(m_src2) + len(c2)] = c2
+        m_stub1 = build_ex.make_copy_stub(m_src1, ex_text_va, len(c1), ex_text_va + len(c1), m_stub2_va)
+        m_stub2 = build_ex.make_copy_stub(m_src2, ex_text_va + len(c1), len(c2), ex_text_va + len(c1) + len(c2), orig_m_pc0)
+        assert len(m_stub1) <= m_stub2_va - m_stub1_va
+        exe[va2off(m_stub1_va) : va2off(m_stub1_va) + len(m_stub1)] = m_stub1
+        exe[va2off(m_stub2_va) : va2off(m_stub2_va) + len(m_stub2)] = m_stub2
+    else:
+        m_stub1 = build_ex.make_copy_stub(m_src1, ex_text_va, len(c1), text_end, orig_m_pc0)
+        exe[va2off(m_stub1_va) : va2off(m_stub1_va) + len(m_stub1)] = m_stub1
+    struct.pack_into("<I", exe, 0x10, m_stub1_va)
     # Hook all 3 PutDispEnv callers in MSH.EXE -> jal ex_ach_putdispenv
     for caller in (0x800119A0, 0x80011B24, 0x80011B2C):
         old_w, = struct.unpack_from("<I", exe, va2off(caller))
         assert old_w == (0x0C000000 | ((0x8005EE04 & 0x0FFFFFFF) >> 2)), f"unexpected @ 0x{caller:08x}: 0x{old_w:08x}"
         struct.pack_into("<I", exe, va2off(caller), 0x0C000000 | ((ex_entry & 0x0FFFFFFF) >> 2))
 
-    # Patch SLUS_002.57 to copy db (0x801221a0) -> 0x801fe780 at boot before launching MSH.EXE!
+    # Patch SLUS_002.57 to copy db (0x801221a0 -> 0x8000e800) + c3 (0x8010fff4 -> 0x8000d470) at boot!
     boot_lba, boot_sz = fmap["SLUS_002.57"]
     boot_exe = bytearray(d.read(boot_lba, boot_sz))
-    b_src = 0x801221A0
-    b_stub_va = 0x801232C0
-    b_off = 0x800 + (b_src - 0x80100000)
-    assert all(x == 0 for x in boot_exe[b_off : b_off + len(db)])
-    boot_exe[b_off : b_off + len(db)] = db
+    b_src1, b_src2 = 0x801221A0, 0x8010FFF4
+    b_stub1_va, b_stub2_va = 0x801232C0, 0x80123340
+    def bva2off(va: int) -> int:
+        return 0x800 + (va - 0x80100000)
+    assert all(x == 0 for x in boot_exe[bva2off(b_src1) : bva2off(b_src1) + len(db)])
+    boot_exe[bva2off(b_src1) : bva2off(b_src1) + len(db)] = db
     orig_b_pc0, = struct.unpack_from("<I", boot_exe, 0x10)
-    b_stub = build_ex.make_copy_stub(b_src, ex_data_va, len(db), data_end, orig_b_pc0)
-    bs_off = 0x800 + (b_stub_va - 0x80100000)
-    assert all(x == 0 for x in boot_exe[bs_off : bs_off + len(b_stub)])
-    boot_exe[bs_off : bs_off + len(b_stub)] = b_stub
-    struct.pack_into("<I", boot_exe, 0x10, b_stub_va)
+    if c3:
+        assert all(x == 0 for x in boot_exe[bva2off(b_src2) : bva2off(b_src2) + len(c3)])
+        boot_exe[bva2off(b_src2) : bva2off(b_src2) + len(c3)] = c3
+        b_stub1 = build_ex.make_copy_stub(b_src1, ex_data_va, len(db), data_end, b_stub2_va)
+        b_stub2 = build_ex.make_copy_stub(b_src2, ex_text_va + len(c1) + len(c2), len(c3), text_end, orig_b_pc0)
+        assert len(b_stub1) <= b_stub2_va - b_stub1_va
+        assert all(x == 0 for x in boot_exe[bva2off(b_stub1_va) : bva2off(b_stub2_va) + len(b_stub2)])
+        boot_exe[bva2off(b_stub1_va) : bva2off(b_stub1_va) + len(b_stub1)] = b_stub1
+        boot_exe[bva2off(b_stub2_va) : bva2off(b_stub2_va) + len(b_stub2)] = b_stub2
+    else:
+        b_stub1 = build_ex.make_copy_stub(b_src1, ex_data_va, len(db), data_end, orig_b_pc0)
+        assert all(x == 0 for x in boot_exe[bva2off(b_stub1_va) : bva2off(b_stub1_va) + len(b_stub1)])
+        boot_exe[bva2off(b_stub1_va) : bva2off(b_stub1_va) + len(b_stub1)] = b_stub1
+    struct.pack_into("<I", boot_exe, 0x10, b_stub1_va)
 
     os.makedirs(BUILD_DIR, exist_ok=True)
     out_bin = os.path.join(BUILD_DIR, "msh_restored.bin")

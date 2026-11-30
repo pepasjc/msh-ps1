@@ -1,6 +1,6 @@
 # Marvel Super Heroes (PS1) — CPS2 Frame Restoration & Fast-Load Patch
 
-Restores **815 cut animation frame slots** (**581 unique frames**, **+10,604 CPS2 arcade tiles**) across all 12 playable characters on a **stock 2 MB PlayStation 1 console** (`SLUS_002.57` + `MSH.EXE`, USA), while **shrinking character disc files by 16.2%** for **faster CD-ROM load times** and **full 60 FPS** combat.
+Restores **1,133 cut animation frame slots** (**669 unique frames**, **+13,073 CPS2 arcade tiles**) across all 12 playable characters on a **stock 2 MB PlayStation 1 console** (`SLUS_002.57` + `MSH.EXE`, USA), while **shrinking character disc files by 17.2%** for **faster CD-ROM load times** and **full 60 FPS** combat.
 
 ## Restoration Results (All 12 Fighters)
 
@@ -10,39 +10,38 @@ Replacing the stock codec with our in-place R3000 **`DSM1`** decoder (`asm/msh_d
 
 | Character | Matched Anims | Restored Slots | Unique Restored | +Arcade Tiles | `.CDX` Size (Stock → Restored) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **Spider-Man** (`PL00`) | 300 | 129 | 90 | **+856** | 493,136 → 416,848 B (**-15.5%**) |
-| **Captain America** (`PL01`) | 225 | 70 | 52 | **+705** | 489,536 → 406,368 B (**-17.0%**) |
-| **Hulk** (`PL02`) | 171 | 61 | 27 | **+790** | 491,104 → 399,216 B (**-18.7%**) |
-| **Iron Man** (`PL03`) | 165 | 82 | 60 | **+905** | 491,168 → 431,456 B (**-12.2%**) |
-| **Wolverine** (`PL04`) | 183 | 49 | 31 | **+604** | 492,880 → 404,448 B (**-17.9%**) |
-| **Psylocke** (`PL05`) | 168 | 72 | 52 | **+772** | 486,960 → 403,344 B (**-17.2%**) |
-| **Shuma-Gorath** (`PL06`) | 247 | 64 | 61 | **+1,118** | 493,904 → 426,816 B (**-13.6%**) |
-| **Magneto** (`PL07`) | 164 | 76 | 54 | **+901** | 493,648 → 394,144 B (**-20.2%**) |
-| **Juggernaut** (`PL08`) | 150 | 33 | 19 | **+1,239** | 491,360 → 393,392 B (**-19.9%**) |
-| **Blackheart** (`PL09`) | 177 | 72 | 54 | **+883** | 486,592 → 435,040 B (**-10.6%**) |
-| **Thanos** (`PL0A`) | 141 | 46 | 33 | **+687** | 485,552 → 403,712 B (**-16.9%**) |
-| **Dr. Doom** (`PL0B`) | 157 | 61 | 48 | **+1,144** | 492,192 → 419,472 B (**-14.8%**) |
-| **TOTAL** | **2,248** | **815** | **581** | **+10,604** | **5,888,032 → 4,934,256 B (-16.2%)** |
+| **Spider-Man** (`PL00`) | 298 | 165 | 77 | **+922** | 493,136 → 410,048 B (**-16.8%**) |
+| **Captain America** (`PL01`) | 224 | 78 | 39 | **+674** | 489,536 → 393,440 B (**-19.6%**) |
+| **Hulk** (`PL02`) | 161 | 56 | 30 | **+755** | 491,104 → 385,008 B (**-21.6%**) |
+| **Iron Man** (`PL03`) | 165 | 149 | 101 | **+1,364** | 491,168 → 425,408 B (**-13.4%**) |
+| **Wolverine** (`PL04`) | 175 | 100 | 53 | **+1,302** | 492,880 → 422,896 B (**-14.2%**) |
+| **Psylocke** (`PL05`) | 156 | 102 | 66 | **+1,204** | 486,960 → 406,768 B (**-16.5%**) |
+| **Blackheart** (`PL06`) | 246 | 69 | 44 | **+1,132** | 493,904 → 411,728 B (**-16.6%**) |
+| **Shuma-Gorath** (`PL07`) | 171 | 174 | 94 | **+1,766** | 493,648 → 414,832 B (**-16.0%**) |
+| **Juggernaut** (`PL08`) | 138 | 47 | 27 | **+1,322** | 491,360 → 388,896 B (**-20.9%**) |
+| **Magneto** (`PL09`) | 171 | 74 | 61 | **+882** | 486,592 → 420,112 B (**-13.7%**) |
+| **Dr. Doom** (`PL0A`) | 146 | 48 | 39 | **+649** | 485,552 → 390,912 B (**-19.5%**) |
+| **Thanos** (`PL0B`) | 157 | 71 | 38 | **+1,101** | 492,192 → 406,640 B (**-17.4%**) |
+| **TOTAL** | **2,208** | **1,133** | **669** | **+13,073** | **5,888,032 → 4,876,688 B (-17.2%)** |
 
 ## Technical Highlights
 
-1. **In-Place `DSM1` Sprite Decoder + Stock Fallback ([asm/msh_dsm.S](asm/msh_dsm.S))**:
-   - Replaces both stock 16-mode row-delta decoders (`0x800451ec` for buffer 1 `0x800898b0`, `0x80045368` for buffer 0 `0x800818b0`) and their 16 helper functions (`0x8004788c..0x80047b0c`) with a 736-byte R3000 `DSM1` decoder (writing directly with 128-byte row stride) + 156-byte compact stock fallback for non-`DSM1` `.CDX` archives (e.g. `SEL0.CDX`/`SEL1.CDX`).
-   - Zero extra RAM used, zero EXE size growth, zero callee-saved registers clobbered.
-2. **Exact CPS2 → PS1 Frame Restorer ([tools/restore_msh.py](tools/restore_msh.py))**:
-   - Decodes the 32 MB CPS2 GFX ROM (`msh.13m..20m`) with exact MAME 64-bit unshuffle and CPS2→PS1 pen remapping (`ps1_pen = (cps2_pen + 1) & 15`, column-major strip order).
-   - Matches PS1 `sec[1]` descriptors to CPS2 sprite descriptors by 128-byte tile hash across all 12 character banks, then aligns PS1 `sec[0]` delta-encoded animation scripts to CPS2 (`0x0963de` table).
-   - Restores reused-frame cuts via 100% offset-preserving in-place 2-byte `sec[1]` halfword offset patches (preserving all `sec[0]` offsets, hitboxes, `CHROVL` references, and stock 2 MB RAM layout).
-3. **Real PS1 / MiSTer FPGA Hardware Safety**:
-   - Zero-VRAM GP0 PIO renderer (`common/ex_ach/psx_osd.c`) strictly polls `GPUSTAT` bit 26 (`0x04000000`, Ready for Cmd Word) — never bit 28 (`0x10000000`, which stalls when `GP1(04h) == 0` during `NOW LOADING...`).
-   - Resident `msh_ex` runtime is placed in verified-untouched low RAM (`0x8000C000..0x8000CF80` `.text`, `0x8000E800..0x8000F870` `.rodata/.data/.bss`), 100% clear of MSH's CD-ROM load buffers (`0x801F3000..0x801FD7FF`) and stack.
-4. **Main Menu Integration, EX Options, Built-in Achievements & Hidden Characters (`common/ex_ach/` + `asm/msh_port.c`)**:
-   - **`EX OPTIONS`** and **`ACHIEVEMENTS`** are integrated directly into MSH's **Main Menu (`MODE SELECT`)** using the game's native Capcom arcade font (`OPT.BIN` runtime patch + BIOS `FlushCache`), and can also be toggled anytime with **`L2 + R2`** (or **`SELECT + L2`**).
-   - **Hidden Characters Unlocked (ON by default, safe `SELECT`-only — never hijacks `L1`/`R1` Heavy Punch/Kick)**:
-     - Hold **`SELECT`** while picking = **Dr. Doom**
-     - Hold **`SELECT + RIGHT`** while picking = **Thanos**
-     - Hold **`SELECT + UP`** while picking = **Anita**
-   - Includes **Infinite Super** toggle, **FPS Meter**, and **18 Built-in Achievements** with live unlock popups & scrollable viewer (gated on active human gameplay — never triggers in Attract/Demo mode).
+1. **In-Place `DSM1` Sprite Decoder + Slot-Safe Stock Fallback ([asm/msh_dsm.S](asm/msh_dsm.S))**:
+   - Replaces both stock 16-mode row-delta decoders (`0x800451ec` for buffer 1 `0x800898b0`, `0x80045368` for buffer 0 `0x800818b0`) and their 16 helper functions (`0x8004788c..0x80047b0c`) with a 748-byte R3000 `DSM1` decoder (writing directly with 128-byte row stride) + 156-byte compact stock fallback.
+   - Dispatches directly from the caller's slot index (`$a2`: 0 = P1, 1 = P2) with KSEG0 pointer, alignment, and range guards so non-player slots and non-`DSM1` `.CDX` archives (`SEL0.CDX`/`SEL1.CDX`) always fall back cleanly.
+2. **Exact CPS2 → PS1 Frame Restorer with Full Validation ([tools/restore_msh.py](tools/restore_msh.py))**:
+   - Decodes stock `sec[3]` tiles with exact per-column `prev_row = 0` resets matching `MSH.EXE 0x8004616c` / `0x800467ac`.
+   - Parses PS1 `sec[0]` animation scripts with exact 32-byte keyframe-0 headers (`MSH.EXE 0x80021168`) and full multi-part CPS2 sprite verification (zero hash collisions).
+   - Validates every restored `sec[1]` descriptor (≤ 196 tiles strictly inside MSH's 210-tile 32 KB scratch buffer, 2-byte aligned `lhu` deltas, `< 0xFFE0` section size, preserved `aux` word) and round-trip verifies 100% of DSM1 tiles.
+   - Embeds a compact `AF01` footer at the end of `sec[0]` enabling live **ARCADE FRAMES: ON / OFF** toggling between restored CPS2 frames and stock PS1 frames with zero extra RAM or CD reads.
+3. **Native MSH Menu Aesthetic for `EX OPTIONS` & `ACHIEVEMENTS` ([asm/msh_port.c](asm/msh_port.c))**:
+   - **`ACHIEVEMENTS`** and **`EX OPTIONS`** are integrated into **`MODE SELECT`** (`ARCADE MODE / VERSUS MODE / ACHIEVEMENTS / EX OPTIONS / OPTION MODE / BACK UP`) and rendered as full native `OPT.BIN` sub-pages using MSH's own starry city skyline (`0x801e004c`), big gold arcade font (`0x80016230`), `OPTION MODE` comic font (`0x80015ee8`), native ★ star icons, magenta/gold highlights, and Capcom menu SFX (`98`/`100`).
+   - Also supports a mid-battle **`L2 + R2`** quick toggle overlay and zero-VRAM GP0 PIO Achievement Unlock popups & FPS Meter (strictly polling `GPUSTAT` bit 26 `0x04000000` for real PS1 / MiSTer FPGA hardware safety).
+4. **Visible & Directly Selectable Hidden Characters (`HIDDEN CHARS: ON` by default)**:
+   - Unlocks MSH's native boss flags (`0x800b79a8..ac`) and extends `SELECT.BIN`'s D-pad grid (`0x801d04d4`) with visible `< DR.DOOM` and `THANOS >` indicators on Character Select — press **LEFT** from Hulk/Iron Man for **Dr. Doom** or **RIGHT** from Juggernaut/Blackheart for **Thanos** (1P and 2P, both with full TV portraits & name banners; note USA `SLUS_002.57` omits Japan-only Anita `PL0C.CDX`).
+5. **Live `ARCADE FRAMES: ON / OFF` Toggle (default `ON`)**:
+   - Switch between restored CPS2 arcade animations and stock PS1 animations anytime from `EX OPTIONS` or mid-battle (`L2 + R2`).
+   - *(Note: PS1 Marvel Super Heroes ported CPS2 damage/hitstun/Infinity Gem logic directly without a separate console rebalance, so no artificial Arcade Balance toggle is needed.)*
 
 ## Building
 

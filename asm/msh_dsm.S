@@ -30,24 +30,33 @@ msh_dec_buf1:                       /* 0x800451ec */
         lui     $v0, BUF1_HI
         addiu   $v0, $v0, BUF1_LO
         b       msh_dec_common
-        addu    $a2, $a0, $v0       /* $a2 = dst */
+        addu    $v0, $a0, $v0       /* $v0 = dst (preserve $a2 = slot!) */
 
 msh_dec_buf0:                       /* 0x800451fc (caller 0x800468c4 patched to jal 0x800451fc) */
         lui     $v0, BUF0_HI
         addiu   $v0, $v0, BUF0_LO
-        addu    $a2, $a0, $v0       /* $a2 = dst */
+        addu    $v0, $a0, $v0       /* $v0 = dst (preserve $a2 = slot!) */
 
 msh_dec_common:
-        /* Select model base $a3 from P1/P2 CDX split: *(0x80078dfc) = P2 CDX base */
-        lui     $t0, 0x8008
-        lw      $t1, -29188($t0)    /* 0x80078dfc = P2 CDX base */
-        lw      $a3, -29176($t0)    /* 0x80078e08 = P1 sec[3] base */
-        sltu    $at, $a1, $t1       /* src < P2_CDX_base ? */
-        bnez    $at, 1f
+        /* Select model base $a3 directly from caller's slot index ($a2: 0=P1, 1=P2).
+         * Non-player slots (>= 2), NULL/non-KSEG0/unaligned pointers, or src < sec[3]
+         * fall straight through to msh_stock_fallback with $a2 = dst! */
+        move    $t0, $a2            /* $t0 = slot */
+        sltiu   $at, $t0, 2         /* only slots 0 (P1) and 1 (P2) can be DSM1 */
+        beqz    $at, goto_stock
+        move    $a2, $v0            /* $a2 = dst (required by both DSM1 and goto_stock) */
+        sll     $t0, $t0, 2
+        lui     $t1, 0x8008
+        addu    $t1, $t1, $t0
+        lw      $a3, -29176($t1)    /* 0x80078e08[slot] = sec[3] base */
         nop
-        lw      $a3, -29172($t0)    /* 0x80078e0c = P2 sec[3] base */
+        bgez    $a3, goto_stock     /* guard NULL / non-KSEG0 pointer */
+        andi    $at, $a3, 3
+        bnez    $at, goto_stock     /* guard unaligned pointer */
+        sltu    $at, $a1, $a3       /* guard src_ptr < sec[3] base */
+        bnez    $at, goto_stock
         nop
-1:      lw      $t2, 0($a3)         /* check 'DSM1' magic (0x314d5344) */
+        lw      $t2, 0($a3)         /* check 'DSM1' magic (0x314d5344) */
         lui     $t3, 0x314d
         ori     $t3, $t3, 0x5344
         bne     $t2, $t3, goto_stock
@@ -155,12 +164,8 @@ mspecial:
         lhu     $t8, 12($t8)
         addiu   $a1, $a1, -1
         addiu   $t2, $t2, -1
-        andi    $at, $v0, 0x2000
-        sll     $t3, $t4, 8
-        or      $t3, $t3, $t4
-        sll     $v0, $t3, 16
         b       mseg
-        or      $t3, $t3, $v0
+        andi    $at, $v0, 0x2000
 
 mseg:   subu    $v1, $t6, $t2
         sltu    $v0, $t8, $v1

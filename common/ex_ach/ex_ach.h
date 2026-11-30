@@ -18,6 +18,13 @@
 #define PAD_CROSS  0x4000u
 #define PAD_SQ     0x8000u
 
+/* Option IDs shared between native menus and in-battle quick overlay */
+#define EX_OPT_ARCADE_FRAMES 0u  /* 1 = ON (default), 0 = OFF (stock PS1 frames) */
+#define EX_OPT_HIDDEN        1u  /* 1 = ON (default), 0 = OFF */
+#define EX_OPT_INFSUPER      2u  /* 0 = OFF (default), 1 = ON (suspends achievements) */
+#define EX_OPT_POPUPS        3u  /* 1 = ON (default), 0 = OFF */
+#define EX_OPT_FPS           4u  /* 0 = OFF (default), 1 = ON */
+
 typedef struct {
     const char *title;
     const char *desc;
@@ -35,11 +42,20 @@ void     port_orig_putdispenv(psx_dispenv_t *env);
 void     port_orig_drawsync(int mode);
 uint16_t port_read_pad(void);
 uint32_t port_vblank_count(void);
-void     port_tick(uint8_t hidden_on, uint8_t inf_super_on, uint8_t ach_enabled);
+void     port_tick(uint8_t hidden_on, uint8_t inf_super_on, uint8_t ach_enabled, uint8_t arcade_frames_on);
+uint8_t  port_wants_osd(void);
+void     port_draw_osd(int dw, int dh);
+uint8_t  port_native_menu_active(void);
+
+/* Shared option / achievement state helpers */
+uint8_t  ex_ach_get_opt(uint8_t id);
+void     ex_ach_toggle_opt(uint8_t id);
+uint8_t  ex_ach_is_unlocked(uint8_t idx);
+void     ex_ach_totals(uint32_t *out_cnt, uint32_t *out_pts, uint32_t *out_max_pts);
 
 /* Called by port_tick() when an achievement condition is met */
 void     ex_ach_unlock(uint8_t idx);
-/* Open EX Options (mode=1) or Achievements (mode=2) directly from the game's Main Menu */
+/* Open EX Options (mode=1) or Achievements (mode=2) overlay */
 void     ex_ach_open(uint8_t mode);
 /* Returns non-zero while EX Options or Achievements overlay is open */
 uint8_t  ex_ach_is_open(void);

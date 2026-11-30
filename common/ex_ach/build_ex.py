@@ -103,10 +103,10 @@ def build_ex_ach_split(
 ENTRY(ex_ach_putdispenv)
 SECTIONS {{
   . = 0x{text_va:08x};
-  .text : {{ *ex_ach*.o(.text*) }}
+  .text : {{ *ex_ach*.o(.text*) *port*.o(.text*) }}
   _etext = .;
   . = 0x{data_va:08x};
-  .text2 : {{ *(EXCLUDE_FILE(*ex_ach*.o) .text*) }}
+  .text2 : {{ *(EXCLUDE_FILE(*ex_ach*.o *port*.o) .text*) }}
   .rodata : {{ *(.rodata*) }}
   .data : {{ *(.data*) }}
   _edata = .;
