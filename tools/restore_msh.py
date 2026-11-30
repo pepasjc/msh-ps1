@@ -486,7 +486,46 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray, cps2_lo: in
     s0 += struct.pack("<4sIII", b"AF01", af_table_off, len(af_records), 0)
     assert (len(s0) & 15) == 0
 
-    # 5. Train DSM1 over ALL unique tiles (stock + restored!) and encode sec[2] + sec[3]
+    # 5. Train DSM1 over ALL unique tiles (stock + restored!), then greedily upgrade
+    #    hot/low-overhead tiles to ultra-fast scratchpad word-wide row-delta (stream_len == 0)
+    #    using all remaining RAM/sector headroom so real PS1/MiSTer hardware stays locked 60 FPS!
+    def encode_fast_rdelta(tile: bytes) -> bytes:
+        out = bytearray(3)
+        out[0] = 0  # stream_len == 0 -> msh_fast_rd
+        rmask = 0
+        prev = bytes(8)
+        for r in range(16):
+            row = tile[r * 8 : (r + 1) * 8]
+            if row != prev:
+                rmask |= 1 << (15 - r)
+                bmask = 0
+                lits = bytearray()
+                for c in range(8):
+                    if row[c] != prev[c]:
+                        bmask |= 1 << (7 - c)
+                        lits.append(row[c])
+                out.append(bmask)
+                out.extend(lits)
+            prev = row
+        struct.pack_into("<H", out, 1, rmask)
+        return bytes(out)
+
+    def verify_fast_rdelta(strm: bytes, expected: bytes) -> None:
+        assert strm[0] == 0
+        rmask, = struct.unpack_from("<H", strm, 1)
+        p = 3
+        prev = bytearray(8)
+        dec = bytearray(128)
+        for r in range(16):
+            if rmask & (1 << (15 - r)):
+                bmask = strm[p]; p += 1
+                assert bmask != 0
+                for c in range(8):
+                    if bmask & (0x80 >> c):
+                        prev[c] = strm[p]; p += 1
+            dec[r * 8 : (r + 1) * 8] = prev
+        assert p == len(strm) and bytes(dec) == expected
+
     u_tiles = list(new_tile_set)
     u_idx = {t: i for i, t in enumerate(u_tiles)}
     data = [XM.tile_ctx(t, 8) + (8,) for t in u_tiles]
@@ -496,21 +535,68 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray, cps2_lo: in
     for i in range(len(u_tiles)):
         S, c, W = data[i]
         n = int(DSM.emit(S, W, tmap[c], choices[i], DSM.R, lens, codes, out_buf))
-        assert n <= 255
+        assert 1 <= n <= 255
         u_streams.append(bytes([n]) + out_buf[:n].tobytes())
+
+    # Count per-tile references across all sprite entries so hot combat tiles upgrade first!
+    u_freq = [0] * len(u_tiles)
+    for etiles in entries:
+        for t in etiles:
+            u_freq[u_idx[t]] += 1
+
+    # Measure exact baseline CDX size with 100% DSM1 to compute safe upgrade budget
+    base_s3_len = len(model_raw) + ((4 - (len(model_raw) & 3)) & 3)
+    base_tiles_len = sum(len(u_streams[u_idx[t]]) for etiles in entries for t in etiles)
+    base_s3_padded = ((base_s3_len + base_tiles_len + 4) + 15) & ~15
+    base_cdx_est = len(rebuild_cdx(blob, {0: bytes(s0), 1: bytes(s1), 2: bytes(len(entries) * 4), 3: bytes(base_s3_padded)}))
+    max_allowed = min(CDX_SLOT_MAX, (len(blob) + 0x7FF) & ~0x7FF) - 0x400
+    budget = max(0, max_allowed - base_cdx_est)
+
+    # Pre-encode fast row-delta candidates (verified bit-exact!) and rank by extra bytes per sqrt(freq)
+    rd_cands = []
+    for i, t in enumerate(u_tiles):
+        rd_s = encode_fast_rdelta(t)
+        verify_fast_rdelta(rd_s, t)
+        extra_total = (len(rd_s) - len(u_streams[i])) * u_freq[i]
+        rd_cands.append((extra_total, i, rd_s))
+
+    n_fast_tiles = 0
+    # Pass 1: upgrade all free wins (fast row-delta <= DSM1!)
+    rem_cands = []
+    for extra_total, i, rd_s in rd_cands:
+        if extra_total <= 0:
+            u_streams[i] = rd_s
+            budget -= extra_total
+            n_fast_tiles += u_freq[i]
+        else:
+            rem_cands.append((extra_total / (u_freq[i] ** 0.65), extra_total, i, rd_s))
+    # Pass 2: greedily upgrade hottest / cheapest-per-tile candidates within RAM & sector budget!
+    rem_cands.sort(key=lambda x: x[0])
+    for _, extra_total, i, rd_s in rem_cands:
+        if extra_total <= budget:
+            u_streams[i] = rd_s
+            budget -= extra_total
+            n_fast_tiles += u_freq[i]
 
     new_s3 = bytearray(model_raw)
     if len(new_s3) & 3:
         new_s3 += bytes(4 - (len(new_s3) & 3))
-    # Verify EVERY unique tile stream round-trips bit-for-bit identical through DSM.ref_decode!
-    ver_mem = np.frombuffer(bytes(new_s3) + b"".join(u_streams) + b"\x00" * 16, np.uint8)
+    # Verify EVERY unique tile stream round-trips bit-for-bit identical (DSM1 or Fast Row-Delta)!
+    dsm_only = [s for s in u_streams if s[0] != 0]
+    ver_mem = np.frombuffer(bytes(new_s3) + b"".join(dsm_only) + b"\x00" * 16, np.uint8)
     ver_out = np.zeros(256, np.uint8)
     vp = len(new_s3)
     for i, strm in enumerate(u_streams):
-        slen = strm[0]
-        DSM.ref_decode(ver_mem, vp + 1, 128, 0, ver_out)
-        assert ver_out[:128].tobytes() == u_tiles[i], f"PL{ci:02X} DSM1 tile {i} round-trip mismatch!"
-        vp += 1 + slen
+        if strm[0] == 0:
+            verify_fast_rdelta(strm, u_tiles[i])
+        else:
+            slen = strm[0]
+            DSM.ref_decode(ver_mem, vp + 1, 128, 0, ver_out)
+            assert ver_out[:128].tobytes() == u_tiles[i], f"PL{ci:02X} DSM1 tile {i} round-trip mismatch!"
+            vp += 1 + slen
+
+    tot_tile_refs = sum(u_freq)
+    print(f"  [fast_rd] PL{ci:02X}: {n_fast_tiles:5d}/{tot_tile_refs:5d} tile refs ({100.0*n_fast_tiles/max(1,tot_tile_refs):5.1f}%) upgraded to Fast Row-Delta!", flush=True)
 
     new_t2 = []
     for etiles in entries:

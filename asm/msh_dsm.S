@@ -55,13 +55,14 @@ msh_dec_common:
         bnez    $at, goto_stock
         ori     $t3, $t3, 0x5344    /* 'DSM1' = 0x314d5344 */
         lw      $t2, 0($a3)         /* check 'DSM1' magic */
-        lbu     $t4, 0($a1)         /* stream_len (fills lw delay slot) */
+        lbu     $t4, 0($a1)         /* stream_len (0 = fast row-delta, 1..254 = DSM1!) */
         bne     $t2, $t3, goto_stock
-        addiu   $a0, $a1, 1         /* $a0 = bitstream start (safe if goto_stock) */
+        addiu   $a0, $a1, 1         /* $a0 = payload start (safe if goto_stock) */
+        beqz    $t4, goto_fast_rd   /* 0 = ultra-fast scratchpad word-wide row-delta! */
+        move    $a1, $v0            /* $a1 = dst (stride 128 B/row; shared by BOTH paths!) */
 
         /* DSM1 tile: [u8 stream_len][bitstream...]
          * Zero stack traffic: save next_src in free scratchpad 0x1f8003ec (-4($t2))! */
-        move    $a1, $v0            /* $a1 = dst (stride 128 B/row) */
         addu    $t7, $a0, $t4       /* $t7 = next_src */
         lui     $t2, 0x1f80
         ori     $t2, $t2, RB        /* $t2 = 0x1f8003f0 (scratchpad row ring) */
@@ -235,6 +236,10 @@ goto_mlong:
         j       mlong
         sll     $t9, $t7, 5
 
+goto_fast_rd:
+        j       msh_fast_rd
+        nop
+
 goto_stock:
         j       STOCK_FB
         move    $a2, $v0
@@ -315,3 +320,49 @@ mlf:    sra     $v0, $v0, 16
         lh      $v0, 0($v0)
         j       mgot
         nop
+
+/* Ultra-fast scratchpad-cached word-wide row-delta tile decoder (stream_len == 0).
+ * Entry: $a0 = payload ptr (u16 row_mask), $a1 = dst (8-byte aligned, stride 128).
+ * Returns: $v0 = next_src_ptr. Zero stack, zero DRAM reads for copied bytes!
+ */
+msh_fast_rd:
+        lbu     $t0, 0($a0)         /* row_mask lo */
+        lbu     $t1, 1($a0)         /* row_mask hi */
+        lui     $t6, 0x1f80
+        ori     $t6, $t6, RB        /* $t6 = 0x1f8003f0 (8-byte scratchpad row buf) */
+        sll     $t1, $t1, 8
+        or      $t0, $t0, $t1       /* $t0 = 16-bit row_mask */
+        sll     $t0, $t0, 16        /* bit 15 -> bit 31 for bgez */
+        sw      $zero, 0($t6)       /* prev_row = all zeros */
+        sw      $zero, 4($t6)
+        move    $t2, $zero          /* cached prev_row word 0 */
+        move    $t3, $zero          /* cached prev_row word 1 */
+        addiu   $a0, $a0, 2         /* advance past row_mask */
+        addiu   $t5, $a1, 2048      /* dst_end = dst + 16 * 128 */
+fr_row: bgez    $t0, fr_same        /* bit 31 == 0 -> unchanged row (4 cycles!) */
+        sll     $t0, $t0, 1
+        lbu     $t4, 0($a0)         /* bmask (bit 7 = col 0 .. bit 0 = col 7) */
+        addiu   $a0, $a0, 1         /* fills $t4 load-delay slot */
+        sll     $t4, $t4, 24        /* bit 7 -> bit 31 */
+        move    $t7, $t6            /* $t7 = &RB[0] */
+fr_bit: bgez    $t4, fr_skip
+        sll     $t4, $t4, 1
+        lbu     $v1, 0($a0)         /* literal byte */
+        addiu   $a0, $a0, 1         /* fills $v1 load-delay slot */
+        sb      $v1, 0($t7)         /* patch 1-cycle scratchpad */
+fr_skip:
+        bnez    $t4, fr_bit         /* early exit once remaining bits == 0! */
+        addiu   $t7, $t7, 1
+        lw      $t2, 0($t6)         /* reload cached row words from scratchpad */
+        lw      $t3, 4($t6)
+        nop                         /* fills $t3 load-delay slot */
+fr_same:
+        swl     $t2, 3($a1)         /* write 8 bytes (alignment-safe for ANY dst offset!) */
+        swr     $t2, 0($a1)
+        swl     $t3, 7($a1)
+        swr     $t3, 4($a1)
+        addiu   $a1, $a1, 128
+        bne     $a1, $t5, fr_row
+        nop
+        jr      $ra
+        move    $v0, $a0            /* return next_src_ptr */
