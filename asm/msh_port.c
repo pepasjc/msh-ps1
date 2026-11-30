@@ -51,10 +51,10 @@ typedef struct {
 static msh_menu_item_t s_menu_tab1[8] = {
     { 10,  8, 2, 2, (const char *)0x801DF284u }, /* ARCADE MODE */
     { 10, 11, 3, 2, (const char *)0x801DF278u }, /* VERSUS MODE */
-    { 10, 14, 3, 2, (const char *)0x801DF26Cu }, /* OPTION MODE */
-    { 14, 17, 3, 2, (const char *)0x801DF264u }, /* BACK UP */
-    { 11, 20, 3, 2, "EX OPTIONS"              },
-    {  9, 23, 3, 2, "ACHIEVEMENTS"            },
+    {  9, 14, 3, 2, "ACHIEVEMENTS"            },
+    { 11, 17, 3, 2, "EX OPTIONS"              },
+    { 10, 20, 3, 2, (const char *)0x801DF26Cu }, /* OPTION MODE */
+    { 14, 23, 3, 2, (const char *)0x801DF264u }, /* BACK UP */
     { 10,  3, 0, 2, (const char *)0x801DF258u }, /* MODE SELECT */
     {  0,  0, 0, 0, (const char *)0           },
 };
@@ -62,9 +62,9 @@ static msh_menu_item_t s_menu_tab1[8] = {
 static msh_menu_item_t s_menu_tab2[7] = {
     { 10,  9, 2, 2, (const char *)0x801DF284u }, /* ARCADE MODE */
     { 10, 12, 3, 2, (const char *)0x801DF278u }, /* VERSUS MODE */
-    { 10, 15, 3, 2, (const char *)0x801DF26Cu }, /* OPTION MODE */
+    {  9, 15, 3, 2, "ACHIEVEMENTS"            },
     { 11, 18, 3, 2, "EX OPTIONS"              },
-    {  9, 21, 3, 2, "ACHIEVEMENTS"            },
+    { 10, 21, 3, 2, (const char *)0x801DF26Cu }, /* OPTION MODE */
     { 10,  3, 0, 2, (const char *)0x801DF258u }, /* MODE SELECT */
     {  0,  0, 0, 0, (const char *)0           },
 };
@@ -98,15 +98,12 @@ static void msh_menu_pad_hook(void) {
     uint16_t f0 = *(volatile uint16_t *)0x801E53F0u;
     uint16_t f4 = *(volatile uint16_t *)0x801E53F4u;
     if ((f0 & 0x0100u) || (f4 & 0x0003u)) {
-        int has_bk = (*(volatile int16_t *)0x801E499Cu != 0);
-        int16_t ex_idx  = has_bk ? 4 : 3;
-        int16_t ach_idx = has_bk ? 5 : 4;
         int16_t cur = *(volatile int16_t *)0x801E53E0u;
-        if (cur == ex_idx || cur == ach_idx) {
+        if (cur == 2 || cur == 3) {
             ((void (*)(int))0x80023750u)(100);
             *(volatile uint16_t *)0x801E53F0u = 0u;
             *(volatile uint16_t *)0x801E53F4u = 0u;
-            ex_ach_open((cur == ex_idx) ? 1u : 2u);
+            ex_ach_open((cur == 2) ? 2u : 1u);
         }
     }
 }
@@ -137,6 +134,13 @@ static void ovl_patch_main_menu(void) {
     U32(0x801E0528u) = 0x24100004u; /* li s0, 4 */
     patch_lui_addiu(0x801E052Cu, 17u, t1);
     U32(0x801E0534u) = JAL(msh_menu_pad_hook);
+    /* Remap cursor dispatch & return-to-menu cursor indices:
+     *   2 = ACHIEVEMENTS, 3 = EX OPTIONS, 4 = OPTION MODE (was 2), 5 = BACK UP (was 3) */
+    U32(0x801E0644u) = 0x24020004u; /* li v0, 4 (OPTION MODE) */
+    U32(0x801E064Cu) = 0x24020005u; /* li v0, 5 (BACK UP) */
+    U32(0x801E0C3Cu) = 0x24020004u; /* li v0, 4 (return from OPTION MODE) */
+    U32(0x801E1184u) = 0x24020005u; /* li v0, 5 (return from BACK UP) */
+    U32(0x801E11D0u) = 0x24020005u; /* li v0, 5 (return from BACK UP) */
     psx_flush_cache();
 }
 
