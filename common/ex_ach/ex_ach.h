@@ -39,13 +39,18 @@ extern const uint8_t   port_ach_count;
 
 /* Per-game hooks implemented in port.c */
 void     port_orig_putdispenv(psx_dispenv_t *env);
-void     port_orig_drawsync(int mode);
 uint16_t port_read_pad(void);
 uint32_t port_vblank_count(void);
 void     port_tick(uint8_t hidden_on, uint8_t inf_super_on, uint8_t ach_enabled, uint8_t arcade_frames_on);
+uint8_t  port_native_menu_active(void);
+#ifdef EX_NATIVE_OSD
+/* Zero-stall native OT font draw (no DrawSync, no GP0 PIO!) */
+void     port_draw_text_px(int px, int py, uint8_t col, const char *s);
+#else
+void     port_orig_drawsync(int mode);
 uint8_t  port_wants_osd(void);
 void     port_draw_osd(int dw, int dh);
-uint8_t  port_native_menu_active(void);
+#endif
 
 /* Shared option / achievement state helpers */
 uint8_t  ex_ach_get_opt(uint8_t id);
@@ -61,3 +66,7 @@ void     ex_ach_open(uint8_t mode);
 uint8_t  ex_ach_is_open(void);
 /* Main PutDispEnv hook entry point */
 void     ex_ach_putdispenv(psx_dispenv_t *env);
+#ifdef EX_NATIVE_OSD
+/* Called from game's native font OT flush hook (right before DrawOTag) */
+void     ex_ach_draw_native(void);
+#endif

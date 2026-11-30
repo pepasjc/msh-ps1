@@ -600,8 +600,16 @@ def main():
         os.path.join(ROOT, "common", "ex_ach"),
         os.path.join(ROOT, "asm", "msh_port.c"),
         ex_text_va, ex_data_va, os.path.join(ROOT, "work"),
-        extra_defs=["EX_NATIVE_ACH"], tag="msh_ex",
+        extra_defs=["EX_NATIVE_ACH", "EX_NATIVE_OSD"], tag="msh_ex",
     )
+    import subprocess as _sp
+    _syms = {}
+    for _ln in _sp.check_output([_mips + "nm.exe", os.path.join(ROOT, "work", "msh_ex.elf")], text=True).splitlines():
+        _p = _ln.split()
+        if len(_p) == 3:
+            _syms[_p[2]] = int(_p[0], 16) & 0xFFFFFFFF
+    font_hook_va = _syms["msh_font_flush_hook"]
+    print(f"[ex_ach] msh_font_flush_hook=0x{font_hook_va:08x}")
     assert text_end <= 0x8000DC00, f"msh_ex .text too big: 0x{text_end:08x}"
     assert len(tb) <= 4192 + 1040 + 2060, f"msh_ex .text exceeds caves: {len(tb)}"
     assert len(db) <= 4192, f"msh_ex data too big: {len(db)}"
@@ -637,6 +645,11 @@ def main():
         old_w, = struct.unpack_from("<I", exe, va2off(caller))
         assert old_w == (0x0C000000 | ((0x8005EE04 & 0x0FFFFFFF) >> 2)), f"unexpected @ 0x{caller:08x}: 0x{old_w:08x}"
         struct.pack_into("<I", exe, va2off(caller), 0x0C000000 | ((ex_entry & 0x0FFFFFFF) >> 2))
+    # Hook all 4 native font OT flush callers (jal 0x800163A8) -> jal msh_font_flush_hook
+    for caller in (0x800159B8, 0x80015A5C, 0x80015B74, 0x80015D34):
+        old_w, = struct.unpack_from("<I", exe, va2off(caller))
+        assert old_w == (0x0C000000 | ((0x800163A8 & 0x0FFFFFFF) >> 2)), f"unexpected @ 0x{caller:08x}: 0x{old_w:08x}"
+        struct.pack_into("<I", exe, va2off(caller), 0x0C000000 | ((font_hook_va & 0x0FFFFFFF) >> 2))
 
     # Patch SLUS_002.57 to copy db (0x801221a0 -> 0x8000e800) + c3 (0x8010fff4 -> 0x8000d470) at boot!
     boot_lba, boot_sz = fmap["SLUS_002.57"]

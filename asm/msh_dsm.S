@@ -17,7 +17,7 @@
         .globl  msh_dec_buf0
         .globl  msh_stock_fallback
 
-#define RB          0x03f0      /* 8-byte row ring in untouched scratchpad */
+#define RB          0x03f0      /* 8-byte row ring in untouched scratchpad (0x1f8003ec = next_src) */
 #define BUF1_HI     0x8009
 #define BUF1_LO     -26448      /* 0x800898b0 */
 #define BUF0_HI     0x8008
@@ -41,35 +41,31 @@ msh_dec_common:
         /* Select model base $a3 directly from caller's slot index ($a2: 0=P1, 1=P2).
          * Non-player slots (>= 2), NULL/non-KSEG0/unaligned pointers, or src < sec[3]
          * fall straight through to msh_stock_fallback with $a2 = dst! */
-        move    $t0, $a2            /* $t0 = slot */
-        sltiu   $at, $t0, 2         /* only slots 0 (P1) and 1 (P2) can be DSM1 */
+        sltiu   $at, $a2, 2         /* only slots 0 (P1) and 1 (P2) can be DSM1 */
         beqz    $at, goto_stock
-        move    $a2, $v0            /* $a2 = dst (required by both DSM1 and goto_stock) */
-        sll     $t0, $t0, 2
+        sll     $t0, $a2, 2
         lui     $t1, 0x8008
         addu    $t1, $t1, $t0
         lw      $a3, -29176($t1)    /* 0x80078e08[slot] = sec[3] base */
-        nop
+        lui     $t3, 0x314d         /* 'DSM1' hi (fills lw delay slot) */
         bgez    $a3, goto_stock     /* guard NULL / non-KSEG0 pointer */
         andi    $at, $a3, 3
         bnez    $at, goto_stock     /* guard unaligned pointer */
         sltu    $at, $a1, $a3       /* guard src_ptr < sec[3] base */
         bnez    $at, goto_stock
-        nop
-        lw      $t2, 0($a3)         /* check 'DSM1' magic (0x314d5344) */
-        lui     $t3, 0x314d
-        ori     $t3, $t3, 0x5344
+        ori     $t3, $t3, 0x5344    /* 'DSM1' = 0x314d5344 */
+        lw      $t2, 0($a3)         /* check 'DSM1' magic */
+        lbu     $t4, 0($a1)         /* stream_len (fills lw delay slot) */
         bne     $t2, $t3, goto_stock
-        nop
+        addiu   $a0, $a1, 1         /* $a0 = bitstream start (safe if goto_stock) */
 
-        /* DSM1 tile: [u8 stream_len][bitstream...] */
-        lbu     $t4, 0($a1)         /* stream_len */
-        addiu   $a0, $a1, 1         /* $a0 = bitstream start */
-        move    $a1, $a2            /* $a1 = dst (stride 128 B/row) */
-        addu    $t7, $a0, $t4       /* save next_src in $k0? NO! Save on stack! */
-        addiu   $sp, $sp, -16
-        sw      $ra, 12($sp)
-        sw      $t7, 8($sp)         /* saved next_src */
+        /* DSM1 tile: [u8 stream_len][bitstream...]
+         * Zero stack traffic: save next_src in free scratchpad 0x1f8003ec (-4($t2))! */
+        move    $a1, $v0            /* $a1 = dst (stride 128 B/row) */
+        addu    $t7, $a0, $t4       /* $t7 = next_src */
+        lui     $t2, 0x1f80
+        ori     $t2, $t2, RB        /* $t2 = 0x1f8003f0 (scratchpad row ring) */
+        sw      $t7, -4($t2)        /* save next_src @ 0x1f8003ec (1-cycle scratchpad!) */
 
         /* === Inline DSM1 single-tile decoder (128-byte row stride) === */
         lbu     $t3, 0($a0)         /* W (= 8) */
@@ -87,9 +83,7 @@ msh_dec_common:
         addiu   $a0, $a0, 5
         addiu   $t5, $a1, 2048      /* dst_end = dst + 16 * 128 */
         addu    $a2, $t9, $a3       /* $a2 = ll_meta */
-        lui     $t2, 0x1f80
-        ori     $t2, $t2, RB
-        addu    $t6, $t2, $t3       /* rb_end = RB + 8 */
+        addu    $t6, $t2, $t3       /* rb_end = RB + 8 = 0x1f8003f8 (hoisted constant!) */
         addiu   $v0, $zero, -1
         sw      $v0, 0($t2)
         sw      $v0, 4($t2)
@@ -128,12 +122,9 @@ mgot:   bltz    $v0, mspecial
 mchk:   bne     $t2, $t6, msym1
         lbu     $v0, 0($t2)
 mrow:   addiu   $a1, $a1, 120       /* 128-byte row stride: +8 written + 120 = +128! */
-        lui     $t2, 0x1f80
-        bne     $a1, $t5, msym
-        ori     $t2, $t2, RB
-dret:   lw      $ra, 12($sp)
-        lw      $v0, 8($sp)         /* return next_src! */
-        addiu   $sp, $sp, 16
+mrow1:  bne     $a1, $t5, msym
+        addiu   $t2, $t6, -8        /* hoisted RB reset: $t6 - 8 = 0x1f8003f0! */
+dret:   lw      $v0, -12($t6)       /* return next_src from 0x1f8003ec! */
         jr      $ra
         nop
 
@@ -148,12 +139,12 @@ mrefill:
         addiu   $a0, $a0, 2
         bne     $t2, $t6, msym
         addiu   $t1, $t1, 16
-        b       mrow
-        nop
+        b       mrow1
+        addiu   $a1, $a1, 120
 
 mspecial:
         sll     $t9, $v0, 17
-        bltz    $t9, mlong
+        bltz    $t9, goto_mlong
         sll     $t9, $v0, 19
         sllv    $t0, $t0, $v1
         bltz    $t9, mesc
@@ -175,7 +166,21 @@ mseg:   subu    $v1, $t6, $t2
         move    $t9, $zero
 1:      addu    $t7, $t2, $v1
         bnez    $at, mfill
+        or      $t8, $a1, $t2
+        /* Fast 8-byte aligned row copy (2x lw/sw instead of 8x lbu/sb) */
+        xori    $v0, $v1, 8
+        andi    $t8, $t8, 3
+        or      $v0, $v0, $t8
+        bnez    $v0, 2f
         nop
+        lw      $v0, 0($t2)
+        lw      $t8, 4($t2)
+        sw      $v0, 0($a1)
+        sw      $t8, 4($a1)
+        addiu   $a1, $a1, 8
+        move    $t2, $t7
+        b       mwrap
+        srl     $t4, $t8, 24
 2:      lbu     $t8, 0($t2)
         addiu   $t2, $t2, 1
         sb      $t8, 0($a1)
@@ -184,20 +189,41 @@ mseg:   subu    $v1, $t6, $t2
         b       mwrap
         lbu     $t4, -1($t2)
 
-mfill:  sb      $t4, 0($t2)
+        /* Fast 4-byte / 8-byte aligned word fill (eliminates write-FIFO stalls on runs!) */
+mfill:  sltiu   $v0, $v1, 4
+        bnez    $v0, mfill_b
+        andi    $t8, $t8, 3
+        bnez    $t8, mfill_b
+        sll     $v0, $t4, 8
+        or      $v0, $v0, $t4
+        sll     $t8, $v0, 16
+        or      $v0, $v0, $t8       /* splat byte $t4 -> 32-bit word */
+        sw      $v0, 0($t2)
+        sw      $v0, 0($a1)
+        addiu   $t2, $t2, 4
+        addiu   $a1, $a1, 4
+        beq     $t2, $t7, mwrap
+        sltiu   $t8, $v1, 8
+        bnez    $t8, mfill_b
+        nop
+        sw      $v0, 0($t2)
+        sw      $v0, 0($a1)
+        addiu   $t2, $t2, 4
+        b       mwrap
+        addiu   $a1, $a1, 4
+mfill_b:
+        sb      $t4, 0($t2)
         addiu   $t2, $t2, 1
         sb      $t4, 0($a1)
-        bne     $t2, $t7, mfill
+        bne     $t2, $t7, mfill_b
         addiu   $a1, $a1, 1
 
 mwrap:  bne     $t2, $t6, 6f
         move    $t8, $t9
         addiu   $a1, $a1, 120       /* 128-byte row stride on row wrap! */
-        lui     $t2, 0x1f80
         beq     $a1, $t5, dret
-        ori     $t2, $t2, RB
+        addiu   $t2, $t6, -8        /* hoisted RB reset */
 6:      bnez    $t8, mseg
-        nop
         andi    $t3, $t4, 0xf0
         sll     $t3, $t3, 4
         bltz    $t1, mrefill
@@ -205,38 +231,13 @@ mwrap:  bne     $t2, $t6, 6f
         b       msym
         nop
 
-mlong:  sll     $t9, $t7, 5
-        addu    $t9, $t9, $a2
-        lw      $v0, 0($t9)
-        lw      $v1, 4($t9)
-        srl     $t8, $t0, 20
-        andi    $at, $v0, 0xffff
-        sltu    $at, $t8, $at
-        bnez    $at, mlf
-        ori     $t7, $zero, 5
-        andi    $at, $v1, 0xffff
-        sltu    $at, $t8, $at
-        move    $v0, $v1
-        bnez    $at, mlf
-        ori     $t7, $zero, 4
-1:      lw      $v0, 8($t9)
-        addiu   $t9, $t9, 4
-        andi    $at, $v0, 0xffff
-        sltu    $at, $t8, $at
-        beqz    $at, 1b
-        addiu   $t7, $t7, -1
-mlf:    sra     $v0, $v0, 16
-        srlv    $t8, $t8, $t7
-        sll     $t8, $t8, 1
-        addu    $v0, $v0, $t8
-        addu    $v0, $v0, $a3
-        lh      $v0, 0($v0)
-        b       mgot
-        nop
+goto_mlong:
+        j       mlong
+        sll     $t9, $t7, 5
 
 goto_stock:
         j       STOCK_FB
-        nop
+        move    $a2, $v0
 
 /* ================================================================ Compact Stock Row-Delta Fallback
  * Linked at 0x8004788c (max 640 bytes, replacing the 16 row-mode functions).
@@ -285,3 +286,32 @@ sbst:   sb      $v0, 0($t7)
         sw      $t2, 980($gp)       /* update prev_row for next tile */
         jr      $ra
         move    $v0, $a1
+
+/* Cold DSM1 long-code Huffman lookup (jumped from goto_mlong with $t9 = $t7 << 5) */
+mlong:  addu    $t9, $t9, $a2
+        lw      $v0, 0($t9)
+        lw      $v1, 4($t9)
+        srl     $t8, $t0, 20
+        andi    $at, $v0, 0xffff
+        sltu    $at, $t8, $at
+        bnez    $at, mlf
+        ori     $t7, $zero, 5
+        andi    $at, $v1, 0xffff
+        sltu    $at, $t8, $at
+        move    $v0, $v1
+        bnez    $at, mlf
+        ori     $t7, $zero, 4
+1:      lw      $v0, 8($t9)
+        addiu   $t9, $t9, 4
+        andi    $at, $v0, 0xffff
+        sltu    $at, $t8, $at
+        beqz    $at, 1b
+        addiu   $t7, $t7, -1
+mlf:    sra     $v0, $v0, 16
+        srlv    $t8, $t8, $t7
+        sll     $t8, $t8, 1
+        addu    $v0, $v0, $t8
+        addu    $v0, $v0, $a3
+        lh      $v0, 0($v0)
+        j       mgot
+        nop
