@@ -433,25 +433,10 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray, cps2_lo: in
             seen_pos.add(sec1_pos)
             restored_slots += 1
 
-    # (b) Apply visual-only frame insertions into sec[0] (in priority order, checking 64KB sec[0] limit!)
-    insert_ops.sort(key=lambda x: (x[0], x[1]))
+    # (b) Note: inserting bytes into sec[0] shifts animation offsets referenced by CHROVL/*.BIN
+    #     and internal sec[0] sub-tables (causing walk/anim crashes on PL00/PL09), so we ONLY apply
+    #     100% offset-preserving in-place patches (a) above!
     planned_inserts: dict[int, bytes] = {}
-    s0_growth = 0
-    for grp, ins_off, ins_frames in insert_ops:
-        if ins_off in planned_inserts:
-            continue
-        chunk = bytearray()
-        ok_all = True
-        for dur, sp in ins_frames:
-            hw = try_add_sp(sp)
-            if hw is None:
-                ok_all = False
-                break
-            chunk += struct.pack("<HHH", 0x6000, dur & 0x7FFF, hw)
-        if ok_all and chunk and (len(s0) + s0_growth + len(chunk)) < 0xFF00:
-            planned_inserts[ins_off] = bytes(chunk)
-            s0_growth += len(chunk)
-            restored_inserts += len(ins_frames)
 
     # Rebuild sec[0] with insertions and shift all u16 anim pointers in sec[0][0..min_anim)!
     if planned_inserts:
@@ -572,25 +557,28 @@ def main():
     struct.pack_into("<I", exe, va2off(DEC_BUF0_CALLER), 0x0C000000 | ((DEC_BUF0_VA & 0x0FFFFFFF) >> 2))
 
     # Inject EX Options + Built-in Achievements + Hidden Chars (Dr. Doom / Thanos / Anita):
-    # - Part 1 (ex_ach .text, ~3.9 KB) stored in MSH.EXE zero cave 0x80077410, copied at MSH pc0 -> 0x801f4000 (clearing src)
-    # - Part 2 (psx_osd + msh_port + .rodata/.bss, ~3.5 KB) stored in SLUS_002.57 zero cave 0x801221a0,
-    #   copied at SLUS_002.57 pc0 -> 0x801f5000 (clearing src)
+    # - Part 1 (ex_ach .text, ~3.9 KB) stored in MSH.EXE zero cave 0x80077410, copied at MSH pc0 -> 0x8000c000 (clearing src)
+    # - Part 2 (psx_osd + msh_port + .rodata/.bss, ~4.2 KB) stored in SLUS_002.57 zero cave 0x801221a0,
+    #   copied at SLUS_002.57 pc0 -> 0x8000e800 (clearing src)
+    # (0x8000c000..0x8000dfff & 0x8000e800..0x8000ffff are unused below MSH.EXE 0x80010000, 100% untouched across all scenes!)
     sys.path.insert(0, os.path.join(ROOT, "common", "ex_ach"))
     import build_ex, json as _json
     _mips = _json.load(open(os.path.join(ROOT, "local_paths.json")))["mips"]
-    ex_text_va = 0x801F4000
-    ex_data_va = 0x801F5000
+    ex_text_va = 0x8000C000
+    ex_data_va = 0x8000E800
     tb, db, ex_entry, text_end, data_end = build_ex.build_ex_ach_split(
         _mips + "gcc.exe", _mips + "ld.exe", _mips + "objcopy.exe", _mips + "nm.exe",
         os.path.join(ROOT, "common", "ex_ach"),
         os.path.join(ROOT, "asm", "msh_port.c"),
         ex_text_va, ex_data_va, os.path.join(ROOT, "work"), tag="msh_ex",
     )
-    assert len(tb) <= 0xFC0, f"msh_ex .text too big: {len(tb)}"
-    assert len(db) <= 0xFC0, f"msh_ex data too big: {len(db)}"
-    # Place tb in MSH.EXE 0x80077410 and stub at 0x80078400 (copies tb -> 0x801f4000 and clears 0x80077410)
+    assert text_end <= 0x8000DC00, f"msh_ex .text too big: 0x{text_end:08x}"
+    assert len(tb) <= 0x1060, f"msh_ex .text too big: {len(tb)}"
+    assert len(db) <= 0x1060, f"msh_ex data too big: {len(db)}"
+    assert data_end <= 0x8000FF80, f"msh_ex BSS overlaps MSH.EXE: 0x{data_end:08x}"
+    # Place tb in MSH.EXE 0x80077410 and stub at 0x80078c60 (copies tb -> 0x8000c000 and clears 0x80077410)
     m_src = 0x80077410
-    m_stub_va = 0x80078400
+    m_stub_va = 0x80078C60
     exe[va2off(m_src) : va2off(m_src) + len(tb)] = tb
     orig_m_pc0, = struct.unpack_from("<I", exe, 0x10)
     m_stub = build_ex.make_copy_stub(m_src, ex_text_va, len(tb), text_end, orig_m_pc0)
@@ -602,11 +590,11 @@ def main():
         assert old_w == (0x0C000000 | ((0x8005EE04 & 0x0FFFFFFF) >> 2)), f"unexpected @ 0x{caller:08x}: 0x{old_w:08x}"
         struct.pack_into("<I", exe, va2off(caller), 0x0C000000 | ((ex_entry & 0x0FFFFFFF) >> 2))
 
-    # Patch SLUS_002.57 to copy db (0x801221a0) -> 0x801f5000 at boot before launching MSH.EXE!
+    # Patch SLUS_002.57 to copy db (0x801221a0) -> 0x801fe780 at boot before launching MSH.EXE!
     boot_lba, boot_sz = fmap["SLUS_002.57"]
     boot_exe = bytearray(d.read(boot_lba, boot_sz))
     b_src = 0x801221A0
-    b_stub_va = 0x80123180
+    b_stub_va = 0x801232C0
     b_off = 0x800 + (b_src - 0x80100000)
     assert all(x == 0 for x in boot_exe[b_off : b_off + len(db)])
     boot_exe[b_off : b_off + len(db)] = db

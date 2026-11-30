@@ -28,12 +28,12 @@ static uint8_t  g_opt_fps;      /* 0 = OFF (default), 1 = ON */
 
 /* Overlay UI state: 0 = closed, 1 = EX OPTIONS, 2 = ACHIEVEMENTS */
 static uint8_t  g_ui_mode;
+static uint8_t  g_ach_return;
 static uint8_t  g_ex_sel;
 static uint8_t  g_ach_sel;
 static uint8_t  g_ach_scroll;
 static uint16_t g_pad_prev;
 static uint8_t  g_rep_cnt;
-static uint8_t  g_hint_timer;
 
 /* Achievements unlock bitmask + popup queue */
 static uint8_t  g_ach_bits[(MAX_ACHS + 7u) / 8u];
@@ -63,6 +63,17 @@ void ex_ach_unlock(uint8_t idx) {
             g_pop_tail = next;
         }
     }
+}
+
+void ex_ach_open(uint8_t mode) {
+    g_ui_mode = mode;
+    g_pad_prev = 0xFFFFu; /* ignore held confirm button from game's Main Menu */
+    if (mode == 1u) g_ex_sel = 0u;
+    if (mode == 2u) { g_ach_sel = 0u; g_ach_scroll = 0u; g_ach_return = 0u; }
+}
+
+uint8_t ex_ach_is_open(void) {
+    return g_ui_mode;
 }
 
 static char *str_cat(char *dst, const char *src) {
@@ -118,7 +129,7 @@ static void handle_ui_input(uint16_t pad, uint16_t nw) {
             switch (g_ex_sel) {
                 case 0: g_opt_hidden   ^= 1u; break;
                 case 1: g_opt_infsuper ^= 1u; break;
-                case 2: g_ui_mode = 2u; break;
+                case 2: g_ach_return = 1u; g_ui_mode = 2u; break;
                 case 3: g_opt_popups   ^= 1u; break;
                 case 4: g_opt_fps      ^= 1u; break;
                 case 5: g_ui_mode = 0u; break;
@@ -126,7 +137,7 @@ static void handle_ui_input(uint16_t pad, uint16_t nw) {
         }
     } else if (g_ui_mode == 2u) {
         /* ACHIEVEMENTS viewer */
-        if (nw & (PAD_TRI | PAD_CIR)) { g_ui_mode = 1u; return; }
+        if (nw & (PAD_TRI | PAD_CIR)) { g_ui_mode = g_ach_return; return; }
         if (port_ach_count == 0u) return;
         if (act & PAD_UP) {
             g_ach_sel = (g_ach_sel == 0u) ? (uint8_t)(port_ach_count - 1u) : (uint8_t)(g_ach_sel - 1u);
@@ -271,7 +282,6 @@ void ex_ach_putdispenv(psx_dispenv_t *env) {
         g_opt_infsuper = 0u;
         g_opt_popups = 1u;
         g_opt_fps = 0u;
-        g_hint_timer = 180u; /* Brief boot/title hint */
         g_last_vb = port_vblank_count();
         g_fps_val = 60u;
     }
@@ -295,7 +305,7 @@ void ex_ach_putdispenv(psx_dispenv_t *env) {
     port_tick(g_opt_hidden, g_opt_infsuper, (uint8_t)(g_opt_infsuper == 0u));
 
     /* Draw OSD only when something needs to be rendered (zero GPU cost otherwise!) */
-    int need_osd = (g_ui_mode != 0u) || g_pop_active || (g_pop_head != g_pop_tail) || g_opt_fps || (g_hint_timer > 0u);
+    int need_osd = (g_ui_mode != 0u) || g_pop_active || (g_pop_head != g_pop_tail) || g_opt_fps;
     if (need_osd && env) {
         port_orig_drawsync(0);
         osd_begin(env);
@@ -309,11 +319,6 @@ void ex_ach_putdispenv(psx_dispenv_t *env) {
         } else {
             if (g_opt_popups) draw_popup(dw);
             if (g_opt_fps) draw_fps(dw);
-            if (g_hint_timer > 0u) {
-                g_hint_timer--;
-                osd_box(8, dh - 20, 152, 13, COL_BORDER);
-                osd_text(12, dh - 17, "L2+R2: EX OPTIONS / ACH", COL_CYAN);
-            }
         }
         osd_end();
     }

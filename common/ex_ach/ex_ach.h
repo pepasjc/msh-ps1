@@ -39,5 +39,9 @@ void     port_tick(uint8_t hidden_on, uint8_t inf_super_on, uint8_t ach_enabled)
 
 /* Called by port_tick() when an achievement condition is met */
 void     ex_ach_unlock(uint8_t idx);
+/* Open EX Options (mode=1) or Achievements (mode=2) directly from the game's Main Menu */
+void     ex_ach_open(uint8_t mode);
+/* Returns non-zero while EX Options or Achievements overlay is open */
+uint8_t  ex_ach_is_open(void);
 /* Main PutDispEnv hook entry point */
 void     ex_ach_putdispenv(psx_dispenv_t *env);

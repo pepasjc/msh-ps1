@@ -4,8 +4,13 @@
 #define GP0 (*(volatile uint32_t *)0x1F801810u)
 #define GP1 (*(volatile uint32_t *)0x1F801814u)
 
+/* Real PS1 / MiSTer FPGA hardware safety:
+ * NEVER poll GPUSTAT bit 28 (0x10000000 = Ready for DMA Block), which is PERMANENTLY 0
+ * whenever GP1(04h) DMA direction == 0 (e.g. during NOW LOADING / DrawSync / attract mode)!
+ * For PIO writes to GP0 (0x1F801810), ALWAYS poll bit 26 (0x04000000 = Ready for Cmd Word).
+ */
 static inline void gpu_wait_cmd(void) {
-    while ((GP1 & 0x10000000u) == 0u) {}
+    while ((GP1 & 0x04000000u) == 0u) {}
 }
 static inline void gpu_wait_idle(void) {
     while ((GP1 & 0x04000000u) == 0u) {}
