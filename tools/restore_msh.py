@@ -291,20 +291,25 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray, cps2_lo: in
     all_s1 = set(s1_hw for _, _, _, kfs in ps1_anims for _, _, _, _, s1_hw in kfs if s1_hw > 0)
     s1_to_sp: dict[int, int] = {}
     s1_aux: dict[int, int] = {}
+    stock_pals: set[int] = set()
     for s1_hw in all_s1:
         parsed = try_parse_s1_desc(bytes(s1), s1_hw * 2, n_ent, entry_ntiles)
         if parsed is None:
             continue
         _p_end, aux, ps1_parts = parsed
         s1_aux[s1_hw] = aux
+        for _px, _py, _peid, _psz, pattr in ps1_parts:
+            stock_pals.add(pattr & 0x1F)
         x0, y0, eid0, _sz0, _attr0 = ps1_parts[0]
         if not entries[eid0]:
             continue
         cands = sig_to_sps.get((len(ps1_parts), x0, y0, entries[eid0][0]))
         if not cands:
             continue
-        # Verify ALL parts (x, y, sz, exact tiles) — zero hash collisions!
+        # Verify ALL parts (x, y, sz, exact tiles); prefer exact attr match!
+        ps1_full_attr = [(px, py, psz, pattr, tuple(entries[peid])) for px, py, peid, psz, pattr in ps1_parts]
         ps1_full = [(px, py, psz, tuple(entries[peid])) for px, py, peid, psz, _pattr in ps1_parts]
+        fallback_sp = None
         for sp in cands:
             cg = sp_cache.get(sp)
             if cg is None:
@@ -315,67 +320,128 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray, cps2_lo: in
             _rp, grids = cg
             if len(grids) != len(ps1_full):
                 continue
-            if all((gx, gy, gsz, gt) == pf for (gx, gy, gsz, _ga, gt), pf in zip(grids, ps1_full)):
+            if all((gx, gy, gsz, ga, gt) == pfa for (gx, gy, gsz, ga, gt), pfa in zip(grids, ps1_full_attr)):
                 s1_to_sp[s1_hw] = sp
+                fallback_sp = None
                 break
+            if fallback_sp is None and all((gx, gy, gsz, gt) == pf for (gx, gy, gsz, _ga, gt), pf in zip(grids, ps1_full)):
+                fallback_sp = sp
+        if fallback_sp is not None and s1_hw not in s1_to_sp:
+            s1_to_sp[s1_hw] = fallback_sp
 
-    # 3. Align each PS1 anim to its exact CPS2 anim and collect in-place reused-frame patches:
+    # 3. Align each PS1 anim to its exact CPS2 anim using STRICT index-ordered + duration scoring!
+    #    Zero unordered 1-vote matches, zero phase-shifted/cyclic-rotation overwrites!
     #    (grp, sec1_pos, orig_s1_hw, cps2_sp)
     patch_ops = []
     matched_anims = 0
 
     for grp, aoff, end_off, kfs in ps1_anims:
+        L_p = len(kfs)
         p_sps = [s1_to_sp.get(s1_hw) for _, _, _, _, s1_hw in kfs]
-        votes: dict[int, int] = {}
-        for sp in set(x for x in p_sps if x is not None):
-            for ai in sp_to_anim.get(sp, []):
-                votes[ai] = votes.get(ai, 0) + 1
-        if not votes:
+        p_durs = [dur_raw & 0x7FFF for _, _, _, dur_raw, _ in kfs]
+        cand_ais: set[int] = set()
+        for sp in p_sps:
+            if sp is not None:
+                cand_ais.update(sp_to_anim.get(sp, []))
+        if not cand_ais:
             continue
-        best_ai = max(votes, key=lambda ai: (votes[ai], -abs(len(cps2_anims[ai]) - len(kfs))))
-        cseq = cps2_anims[best_ai]
-        if votes[best_ai] < 1:
-            continue
-        matched_anims += 1
 
-        L_p, L_c = len(kfs), len(cseq)
-        c_idx = [-1] * L_p
-        cur_c = 0
-        for k in range(L_p):
-            sp = p_sps[k]
-            if sp is None:
+        loc_cnt: dict[int, int] = {}
+        for _, _, _, _, hw in kfs:
+            loc_cnt[hw] = loc_cnt.get(hw, 0) + 1
+
+        # Case A: Same-length exact index-ordered + duration alignment
+        best_eq_score = (0, 0, 0)
+        best_eq_ais: list[int] = []
+        for ai in cand_ais:
+            cseq = cps2_anims[ai]
+            if len(cseq) != L_p:
                 continue
-            for j in range(cur_c, L_c):
-                if cseq[j][1] == sp:
-                    c_idx[k] = j
-                    cur_c = j + 1
-                    break
+            exact_sp = sum(1 for k in range(L_p) if p_sps[k] is not None and cseq[k][1] == p_sps[k])
+            if exact_sp == 0:
+                continue
+            exact_dur = sum(1 for k in range(L_p) if cseq[k][0] == p_durs[k])
+            exact_both = sum(1 for k in range(L_p) if p_sps[k] is not None and cseq[k][1] == p_sps[k] and cseq[k][0] == p_durs[k])
+            sc = (exact_both, exact_sp, exact_dur)
+            if sc > best_eq_score:
+                best_eq_score = sc
+                best_eq_ais = [ai]
+            elif sc == best_eq_score:
+                best_eq_ais.append(ai)
 
-        if L_p == L_c:
-            for k in range(L_p):
-                kf_s, kf_e, sec1_pos, dur_raw, s1_hw = kfs[k]
-                if sec1_pos < 0 or s1_hw == 0:
-                    continue
-                sp_want = cseq[k][1]
-                sp_have = p_sps[k]
-                if sp_have is not None and sp_want != sp_have:
+        if best_eq_ais:
+            exact_both, exact_sp, exact_dur = best_eq_score
+            # Require high confidence: >=2 exact index sp matches (or L_p==2 with 1 exact sp + both durs matching)
+            # AND >=60% exact duration parity across the entire animation!
+            if (exact_sp >= 2 or (L_p == 2 and exact_sp == 1 and exact_dur == 2)) and exact_dur * 5 >= L_p * 3:
+                matched_anims += 1
+                cseq = cps2_anims[best_eq_ais[0]]
+                for k in range(L_p):
+                    kf_s, kf_e, sec1_pos, dur_raw, s1_hw = kfs[k]
+                    if sec1_pos < 0 or s1_hw == 0:
+                        continue
+                    sp_want = cseq[k][1]
+                    sp_have = p_sps[k]
+                    if sp_have is None or sp_want == sp_have:
+                        continue
+                    # If multiple top-scoring CPS2 anims tied, only patch if they all agree on slot k!
+                    if len(best_eq_ais) > 1 and any(cps2_anims[a][k][1] != sp_want for a in best_eq_ais[1:]):
+                        continue
+                    # Require either exact duration match at slot k OR local duplicate s1_hw
+                    if cseq[k][0] != p_durs[k] and loc_cnt[s1_hw] < 2:
+                        continue
                     patch_ops.append((grp, sec1_pos, s1_hw, sp_want))
-        else:
+                continue
+
+        # Case B: Longer CPS2 anim (L_c > L_p) — strict ordered subsequence with >=3 anchors
+        #         and ONLY patch locally-reused duplicate frames with exact duration match!
+        best_sub = None
+        best_sub_score = (0, 0, -9999)
+        for ai in cand_ais:
+            cseq = cps2_anims[ai]
+            L_c = len(cseq)
+            if L_c <= L_p:
+                continue
+            c_idx = [-1] * L_p
+            cur_c = 0
+            m_sp = 0
+            m_both = 0
+            for k in range(L_p):
+                sp = p_sps[k]
+                if sp is None:
+                    continue
+                for j in range(cur_c, L_c):
+                    if cseq[j][1] == sp:
+                        c_idx[k] = j
+                        cur_c = j + 1
+                        m_sp += 1
+                        if cseq[j][0] == p_durs[k]:
+                            m_both += 1
+                        break
+            if m_sp >= 3:
+                sc = (m_both, m_sp, -(L_c - L_p))
+                if sc > best_sub_score:
+                    best_sub_score = sc
+                    best_sub = (ai, c_idx)
+
+        if best_sub is not None:
+            matched_anims += 1
+            ai, c_idx = best_sub
+            cseq = cps2_anims[ai]
+            L_c = len(cseq)
             for k in range(L_p):
                 if c_idx[k] >= 0:
                     continue
                 kf_s, kf_e, sec1_pos, dur_raw, s1_hw = kfs[k]
-                if sec1_pos < 0 or s1_hw == 0:
+                if sec1_pos < 0 or s1_hw == 0 or loc_cnt[s1_hw] < 2:
                     continue
                 ci_prev = next((c_idx[m] for m in range(k - 1, -1, -1) if c_idx[m] >= 0), -1)
                 ci_next = next((c_idx[m] for m in range(k + 1, L_p) if c_idx[m] >= 0), L_c)
                 if ci_prev >= 0 and ci_prev + 1 < ci_next:
-                    cand_j = ci_prev + 1
-                    for j in range(ci_prev + 1, ci_next):
-                        if cseq[j][0] == (dur_raw & 0x7FFF) and cseq[j][1] != p_sps[k]:
-                            cand_j = j
-                            break
-                    if cseq[cand_j][1] != p_sps[k]:
+                    # Only patch if there is a unique exact-dur candidate strictly between anchors
+                    cands_j = [j for j in range(ci_prev + 1, ci_next) if cseq[j][0] == p_durs[k] and cseq[j][1] != p_sps[k]]
+                    if len(cands_j) == 1:
+                        cand_j = cands_j[0]
                         c_idx[k] = cand_j
                         patch_ops.append((grp, sec1_pos, s1_hw, cseq[cand_j][1]))
 
@@ -402,6 +468,9 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray, cps2_lo: in
         if not parts or len(parts) > 80:
             return None
         rev_parts = list(reversed(parts))
+        # Validate every part uses a valid stock character palette!
+        if any((attr & 0x1F) not in stock_pals for _, _, _, _, _, attr, _, _ in rev_parts):
+            return None
         total_tiles = sum(nx * ny for _, _, nx, ny, _, _, _, _ in rev_parts)
         if total_tiles == 0 or total_tiles > MAX_FRAME_TILES:
             skipped_oversize += 1
@@ -409,6 +478,7 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray, cps2_lo: in
         part_grids = []
         inc_tiles = []
         inc_entries = 0
+        has_nonzero_px = False
         for _, code, nx, ny, sz, attr, x, y in rev_parts:
             grid = []
             for dx in range(nx):
@@ -416,7 +486,10 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray, cps2_lo: in
                     tid = (bank << 16) | ((code & ~0xF) + ((code + dx) & 0xF) + 0x10 * dy)
                     if tid >= len(T):
                         return None
-                    grid.append(T[tid].tobytes())
+                    tb = T[tid].tobytes()
+                    if not has_nonzero_px and any(tb):
+                        has_nonzero_px = True
+                    grid.append(tb)
             gkey = tuple(grid)
             part_grids.append((gkey, grid))
             if gkey not in grid_to_id:
@@ -424,6 +497,8 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray, cps2_lo: in
                 for tb in grid:
                     if tb not in new_tile_set:
                         inc_tiles.append(tb)
+        if not has_nonzero_px:
+            return None
 
         est_new_s1 = len(s1) + 8 + 8 * len(rev_parts) + 16
         est_new_s2 = (len(entries) + inc_entries + 4) * 4
