@@ -522,7 +522,7 @@ static void apply_arcade_frames(uint8_t want_arcade) {
         if (foot[3] == target) continue;
         uint32_t tab_off = foot[1];
         uint32_t cnt     = foot[2];
-        if (cnt > 512u || tab_off + cnt * 6u > (s1_va - s0_va - 16u)) continue;
+        if (cnt > 4096u || tab_off + cnt * 6u > (s1_va - s0_va - 16u)) continue;
         volatile uint16_t *tab = (volatile uint16_t *)(s0_va + tab_off);
         for (uint32_t i = 0u; i < cnt; i++) {
             uint16_t pos = tab[i * 3u + 0u];
