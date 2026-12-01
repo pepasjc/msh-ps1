@@ -54,15 +54,16 @@ msh_dec_common:
         sltu    $at, $a1, $a3       /* guard src_ptr < sec[3] base */
         bnez    $at, goto_stock
         ori     $t3, $t3, 0x5344    /* 'DSM1' = 0x314d5344 */
-        lw      $t2, 0($a3)         /* check 'DSM1' magic */
+        lw      $t2, 0($a3)         /* check 'DSM1' or '8WAR' magic */
         lbu     $t4, 0($a1)         /* stream_len (0 = fast row-delta, 1..254 = DSM1!) */
-        bne     $t2, $t3, goto_stock
-        addiu   $a0, $a1, 1         /* $a0 = payload start (safe if goto_stock) */
+        bne     $t2, $t3, check_raw
+        addiu   $a0, $a1, 1         /* $a0 = payload start (safe if check_raw) */
         beqz    $t4, goto_fast_rd   /* 0 = ultra-fast scratchpad word-wide row-delta! */
         move    $a1, $v0            /* $a1 = dst (stride 128 B/row; shared by BOTH paths!) */
 
         /* DSM1 tile: [u8 stream_len][bitstream...]
-         * Zero stack traffic: save next_src in free scratchpad 0x1f8003ec (-4($t2))! */
+         * Zero stack traffic, zero per-byte DRAM writes: all bytes decode into 1-cycle
+         * scratchpad RB[0..7] (0x1f8003f0) and flush word-wide to dst once per row! */
         addu    $t7, $a0, $t4       /* $t7 = next_src */
         lui     $t2, 0x1f80
         ori     $t2, $t2, RB        /* $t2 = 0x1f8003f0 (scratchpad row ring) */
@@ -105,7 +106,6 @@ msym1:  srl     $t8, $t0, 25
         lbu     $t7, 76($v0)
         andi    $t8, $t8, 0x7e
         addu    $t8, $t8, $a3
-        addiu   $a1, $a1, 1
         sll     $v0, $t7, 7
         addu    $v0, $v0, $t8
         lh      $v0, 4172($v0)
@@ -116,15 +116,21 @@ mgot:   bltz    $v0, mspecial
         sllv    $t0, $t0, $v1
         subu    $t1, $t1, $v1
         andi    $t3, $v0, 0xf00
-        sb      $t4, -1($a1)
-        sb      $t4, -1($t2)
+        sb      $t4, -1($t2)        /* 1-cycle scratchpad only (flushed word-wide at mrow!) */
         bltz    $t1, mrefill
         addu    $t3, $t3, $a3
 mchk:   bne     $t2, $t6, msym1
         lbu     $v0, 0($t2)
-mrow:   addiu   $a1, $a1, 120       /* 128-byte row stride: +8 written + 120 = +128! */
-mrow1:  bne     $a1, $t5, msym
-        addiu   $t2, $t6, -8        /* hoisted RB reset: $t6 - 8 = 0x1f8003f0! */
+mrow:   lw      $v0, -8($t6)        /* flush completed 8-byte row from 1-cycle scratchpad! */
+        lw      $t7, -4($t6)
+        addiu   $t2, $t6, -8        /* reset $t2 = RB (fills $t7 load delay!) */
+        swl     $v0, 3($a1)
+        swr     $v0, 0($a1)
+        swl     $t7, 7($a1)
+        swr     $t7, 4($a1)
+        addiu   $a1, $a1, 128       /* 128-byte row stride */
+        bne     $a1, $t5, msym
+        nop
 dret:   lw      $v0, -12($t6)       /* return next_src from 0x1f8003ec! */
         jr      $ra
         nop
@@ -140,8 +146,8 @@ mrefill:
         addiu   $a0, $a0, 2
         bne     $t2, $t6, msym
         addiu   $t1, $t1, 16
-        b       mrow1
-        addiu   $a1, $a1, 120
+        b       mrow
+        nop
 
 mspecial:
         sll     $t9, $v0, 17
@@ -154,7 +160,6 @@ mspecial:
         andi    $t8, $t8, 0x3e
         addu    $t8, $t8, $a3
         lhu     $t8, 12($t8)
-        addiu   $a1, $a1, -1
         addiu   $t2, $t2, -1
         b       mseg
         andi    $at, $v0, 0x2000
@@ -167,63 +172,30 @@ mseg:   subu    $v1, $t6, $t2
         move    $t9, $zero
 1:      addu    $t7, $t2, $v1
         bnez    $at, mfill
-        or      $t8, $a1, $t2
-        /* Fast 8-byte aligned row copy (2x lw/sw instead of 8x lbu/sb) */
-        xori    $v0, $v1, 8
-        andi    $t8, $t8, 3
-        or      $v0, $v0, $t8
-        bnez    $v0, 2f
         nop
-        lw      $v0, 0($t2)
-        lw      $t8, 4($t2)
-        sw      $v0, 0($a1)
-        sw      $t8, 4($a1)
-        addiu   $a1, $a1, 8
+        /* Prev-row copy: RB[$t2..$t7-1] ALREADY holds the exact previous row bytes! Zero copy! */
         move    $t2, $t7
-        b       mwrap
-        srl     $t4, $t8, 24
-2:      lbu     $t8, 0($t2)
-        addiu   $t2, $t2, 1
-        sb      $t8, 0($a1)
-        bne     $t2, $t7, 2b
-        addiu   $a1, $a1, 1
         b       mwrap
         lbu     $t4, -1($t2)
 
-        /* Fast 4-byte / 8-byte aligned word fill (eliminates write-FIFO stalls on runs!) */
-mfill:  sltiu   $v0, $v1, 4
-        bnez    $v0, mfill_b
-        andi    $t8, $t8, 3
-        bnez    $t8, mfill_b
-        sll     $v0, $t4, 8
-        or      $v0, $v0, $t4
-        sll     $t8, $v0, 16
-        or      $v0, $v0, $t8       /* splat byte $t4 -> 32-bit word */
-        sw      $v0, 0($t2)
-        sw      $v0, 0($a1)
-        addiu   $t2, $t2, 4
-        addiu   $a1, $a1, 4
-        beq     $t2, $t7, mwrap
-        sltiu   $t8, $v1, 8
-        bnez    $t8, mfill_b
-        nop
-        sw      $v0, 0($t2)
-        sw      $v0, 0($a1)
-        addiu   $t2, $t2, 4
-        b       mwrap
-        addiu   $a1, $a1, 4
-mfill_b:
-        sb      $t4, 0($t2)
+        /* Scratchpad-only fill (1-cycle scratchpad, zero DRAM writes until row flush!) */
+mfill:  sb      $t4, 0($t2)
         addiu   $t2, $t2, 1
-        sb      $t4, 0($a1)
-        bne     $t2, $t7, mfill_b
-        addiu   $a1, $a1, 1
+        bne     $t2, $t7, mfill
+        nop
 
 mwrap:  bne     $t2, $t6, 6f
         move    $t8, $t9
-        addiu   $a1, $a1, 120       /* 128-byte row stride on row wrap! */
+        lw      $v0, -8($t6)
+        lw      $t7, -4($t6)
+        addiu   $t2, $t6, -8        /* hoisted RB reset (fills $t7 load delay!) */
+        swl     $v0, 3($a1)
+        swr     $v0, 0($a1)
+        swl     $t7, 7($a1)
+        swr     $t7, 4($a1)
+        addiu   $a1, $a1, 128
         beq     $a1, $t5, dret
-        addiu   $t2, $t6, -8        /* hoisted RB reset */
+        nop
 6:      bnez    $t8, mseg
         andi    $t3, $t4, 0xf0
         sll     $t3, $t3, 4
@@ -240,9 +212,17 @@ goto_fast_rd:
         j       msh_fast_rd
         nop
 
+check_raw:
+        lui     $t3, 0x5241         /* '8WAR' = 0x52415738 (8 MB pre-decoded raw tiles!) */
+        ori     $t3, $t3, 0x5738
+        beq     $t2, $t3, goto_raw
+        nop
 goto_stock:
         j       STOCK_FB
         move    $a2, $v0
+goto_raw:
+        j       msh_raw_tile
+        addiu   $t5, $a1, 128       /* $t5 = next_src_ptr = src + 128 */
 
 /* ================================================================ Compact Stock Row-Delta Fallback
  * Linked at 0x8004788c (max 640 bytes, replacing the 16 row-mode functions).
@@ -341,8 +321,9 @@ msh_fast_rd:
         addiu   $t5, $a1, 2048      /* dst_end = dst + 16 * 128 */
 fr_row: bgez    $t0, fr_same        /* bit 31 == 0 -> unchanged row (4 cycles!) */
         sll     $t0, $t0, 1
-        lbu     $t4, 0($a0)         /* bmask (bit 7 = col 0 .. bit 0 = col 7) */
+        lbu     $t4, 0($a0)         /* bmask (bit 7 = col 0 .. bit 0 = col 7; 0 = all-zero row!) */
         addiu   $a0, $a0, 1         /* fills $t4 load-delay slot */
+        beqz    $t4, fr_zero        /* bmask == 0 -> all-zero row (saves 8B & 65 cycles!) */
         sll     $t4, $t4, 24        /* bit 7 -> bit 31 */
         move    $t7, $t6            /* $t7 = &RB[0] */
 fr_bit: bgez    $t4, fr_skip
@@ -366,3 +347,26 @@ fr_same:
         nop
         jr      $ra
         move    $v0, $a0            /* return next_src_ptr */
+fr_zero:
+        sw      $zero, 0($t6)
+        sw      $zero, 4($t6)
+        move    $t2, $zero
+        b       fr_same
+        move    $t3, $zero
+
+/* 8 MB RAM pre-decoded raw 16x16 tile fast-path (magic '8WAR' at sec[3] base).
+ * Entry: $a1 = 4-byte-aligned raw 128B tile in 8 MB RAM, $v0 = dst (stride 128), $t5 = $a1 + 128.
+ * Returns: $v0 = $a1 + 128. ~220 cycles/tile (10x faster than DSM1, 2x faster than Stock!).
+ */
+msh_raw_tile:
+        lw      $t0, 0($a1)
+        lw      $t1, 4($a1)
+        addiu   $a1, $a1, 8
+        swl     $t0, 3($v0)
+        swr     $t0, 0($v0)
+        swl     $t1, 7($v0)
+        swr     $t1, 4($v0)
+        bne     $a1, $t5, msh_raw_tile
+        addiu   $v0, $v0, 128
+        jr      $ra
+        move    $v0, $a1

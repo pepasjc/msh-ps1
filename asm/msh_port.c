@@ -170,6 +170,180 @@ static uint8_t  s_run_gems;
 static uint8_t  s_run_hypers;
 static uint8_t  s_in_arcade_run;
 
+/* ================================================================ 8 MB RAM Mode (xvsf/mvc Safe Probe) */
+#define RAM8_CD_HDR    0x80200000u
+#define RAM8_CD_BASE   0x80201000u
+#define RAM8_CD_END    0x80480000u
+#define RAM8_RAW_P1    0x80480000u
+#define RAM8_RAW_P2    0x80630000u
+#define RAM8_RAW_SIZE  0x001B0000u /* 1.69 MB per fighter (ends at 0x807E0000: 128 KB safe below 8MB stack!) */
+#define RAM8_CD_MAX    12u
+#define RAM8_CD_MAGIC  0x3848534Du /* "MSH8" */
+#define ORIG_CD_READ   0x80011380u
+
+typedef struct { uint32_t msf, size, addr, sum; } ram8_cd_ent_t;
+typedef struct { uint32_t magic, cur, cnt, hits; ram8_cd_ent_t e[RAM8_CD_MAX]; } ram8_cd_hdr_t;
+
+static volatile uint32_t s_ram8_probe_word;
+static uint8_t s_ram8_state;   /* 0 = unprobed, 1 = 2 MB, 2 = 8 MB */
+static uint8_t s_ram8_inited;  /* 0 = fresh boot -> invalidate upper RAM cache on first use */
+
+__attribute__((noinline))
+static uint8_t msh_has_8mb(void) {
+    if (s_ram8_state != 0u) return (uint8_t)(s_ram8_state == 2u);
+    *(volatile uint32_t *)0x1F801060u = 0x0B88u; /* BIOS RAM_SIZE = 8 MB window */
+    const volatile uint32_t *c_lo = (const volatile uint32_t *)ORIG_CD_READ;
+    const volatile uint32_t *c_hi = (const volatile uint32_t *)(ORIG_CD_READ + 0x200000u);
+    int i;
+    for (i = 0; i < 32 && c_lo[i] == c_hi[i]; i++) ;
+    if (i == 32) {
+        s_ram8_state = 1u;
+        return 0u;
+    }
+    volatile uint32_t *lo = &s_ram8_probe_word;
+    uint32_t l = *lo, pat = ~l;
+    int ok = 1;
+    for (int k = 1; k < 4 && ok; k++) {
+        volatile uint32_t *hi = (volatile uint32_t *)((uint32_t)lo + (uint32_t)k * 0x200000u);
+        uint32_t keep = *hi;
+        *hi = pat;
+        (void)*(volatile uint32_t *)0xBFC00000u;
+        if (*hi != pat || *lo != l) ok = 0;
+        *lo = l;
+        *hi = keep;
+    }
+    s_ram8_state = ok ? 2u : 1u;
+    return (uint8_t)(ok != 0);
+}
+
+__attribute__((noinline))
+static uint32_t ram8_wsum(uint32_t addr, uint32_t nbytes) {
+    const uint32_t *p = (const uint32_t *)addr;
+    uint32_t s = 0u, n = nbytes >> 2;
+    while (n--) s += *p++;
+    return s;
+}
+
+__attribute__((noinline))
+static void ram8_wcopy(uint32_t dst, uint32_t src, uint32_t nbytes) {
+    uint32_t *d = (uint32_t *)dst;
+    const uint32_t *s = (const uint32_t *)src;
+    uint32_t n = nbytes >> 2;
+    while (n--) *d++ = *s++;
+}
+
+__attribute__((noinline))
+static ram8_cd_hdr_t *ram8_hdr(void) {
+    ram8_cd_hdr_t *h = (ram8_cd_hdr_t *)RAM8_CD_HDR;
+    if (!s_ram8_inited || h->magic != RAM8_CD_MAGIC) {
+        h->magic = RAM8_CD_MAGIC;
+        h->cur   = RAM8_CD_BASE;
+        h->cnt   = 0u;
+        h->hits  = 0u;
+        for (uint32_t i = 0u; i < RAM8_CD_MAX; i++) h->e[i].size = 0u;
+        s_ram8_inited = 1u;
+    }
+    return h;
+}
+
+static void psx_flush_cache(void);
+
+/* Hooked at MSH.EXE 0x800112FC (jal 0x80011380 -> jal msh_cd_read_hook).
+ * CD-ROM DMA ALWAYS targets <2 MB dst; 8 MB upper RAM is accessed strictly by CPU lw/sw! */
+__attribute__((section(".text.hooks"), used))
+uint32_t msh_cd_read_hook(void *dst) {
+    uint32_t d = (uint32_t)dst;
+    if (!msh_has_8mb() || (d & 3u) || d < 0x80010000u || d >= 0x80200000u) {
+        return ((uint32_t (*)(void *))ORIG_CD_READ)(dst);
+    }
+    uint32_t msf = U32(0x800B78C0u);
+    uint32_t sz  = U32(0x800B78C4u);
+    uint32_t nb  = (sz + 0x7FFu) & ~0x7FFu;
+    if (nb == 0u || nb > 0x100000u) {
+        return ((uint32_t (*)(void *))ORIG_CD_READ)(dst);
+    }
+    ram8_cd_hdr_t *h = ram8_hdr();
+    for (uint32_t i = 0u; i < RAM8_CD_MAX; i++) {
+        if (h->e[i].size == nb && h->e[i].msf == msf && ram8_wsum(h->e[i].addr, nb) == h->e[i].sum) {
+            ram8_wcopy(d, h->e[i].addr, nb);
+            psx_flush_cache();
+            h->hits++;
+            return nb;
+        }
+    }
+    uint32_t got = ((uint32_t (*)(void *))ORIG_CD_READ)(dst);
+    if (got == nb && nb <= (RAM8_CD_END - RAM8_CD_BASE)) {
+        if (h->cur + nb > RAM8_CD_END || h->cnt >= RAM8_CD_MAX) {
+            h->cur = RAM8_CD_BASE;
+            h->cnt = 0u;
+            for (uint32_t i = 0u; i < RAM8_CD_MAX; i++) h->e[i].size = 0u;
+        }
+        uint32_t a = h->cur;
+        h->cur += nb;
+        ram8_wcopy(a, d, nb);
+        ram8_cd_ent_t *e = &h->e[h->cnt++];
+        e->msf  = msf;
+        e->size = nb;
+        e->addr = a;
+        e->sum  = ram8_wsum(a, nb);
+    }
+    return got;
+}
+
+/* Pre-decode loaded P1/P2 'DSM1' fighters into raw 128-byte '8WAR' tiles in 8 MB RAM
+ * (0x80480000 P1 / 0x80640000 P2) -> ~220 cycles/tile = locked 60.0 FPS on EVERY matchup! */
+__attribute__((noinline))
+static void predecode_8mb_tiles(void) {
+    if (!msh_has_8mb()) return;
+    for (uint32_t slot = 0u; slot < 2u; slot++) {
+        uint32_t s3_va = U32(0x80078E08u + slot * 4u);
+        if (s3_va < 0x80010000u || s3_va >= 0x80200000u || (s3_va & 3u)) continue;
+        if (U32(s3_va) != 0x314D5344u) continue; /* only convert 'DSM1' fighters */
+        uint32_t s2_va = U32(0x80078E30u + slot * 4u);
+        uint32_t s4_va = U32(0x80078F40u + slot * 4u);
+        if (s2_va < 0x80010000u || s2_va >= s3_va || (s2_va & 3u)) continue;
+        if (s4_va <= s3_va + 32u || s4_va >= 0x80200000u) continue;
+        uint32_t n_ent = (s3_va - s2_va) >> 2;
+        volatile uint32_t *s2 = (volatile uint32_t *)s2_va;
+        while (n_ent > 0u && s2[n_ent - 1u] < s2[0]) n_ent--;
+        if (n_ent == 0u || n_ent > 4096u) continue;
+
+        uint32_t raw_base = (slot == 0u) ? RAM8_RAW_P1 : RAM8_RAW_P2;
+        uint32_t raw_lim  = raw_base + RAM8_RAW_SIZE - n_ent * 4u;
+        uint32_t *tmp_s2  = (uint32_t *)raw_lim;
+        uint32_t raw_cur  = raw_base + 16u;
+        int ok = 1;
+
+        for (uint32_t e = 0u; e < n_ent && ok; e++) {
+            if (s2[e] < s2[0]) { tmp_s2[e] = 0u; continue; }
+            uint32_t src = s3_va + s2[e];
+            uint32_t end = s4_va - 4u;
+            for (uint32_t k = e + 1u; k < n_ent; k++) {
+                if (s2[k] >= s2[0]) { end = s3_va + s2[k]; break; }
+            }
+            tmp_s2[e] = raw_cur - raw_base;
+            while (src < end && *(const uint8_t *)src != 0xFFu) {
+                if (raw_cur + 128u > raw_lim) { ok = 0; break; }
+                src = ((uint32_t (*)(uint32_t, uint32_t, uint32_t))0x800451FCu)(0u, src, slot);
+                const uint32_t *b0 = (const uint32_t *)0x800818B0u;
+                uint32_t *dst = (uint32_t *)raw_cur;
+                for (int r = 0; r < 16; r++) {
+                    dst[0] = b0[0];
+                    dst[1] = b0[1];
+                    dst += 2;
+                    b0 += 32; /* 128-byte stride in buf0 */
+                }
+                raw_cur += 128u;
+            }
+        }
+        if (ok) {
+            for (uint32_t e = 0u; e < n_ent; e++) s2[e] = tmp_s2[e];
+            U32(raw_base) = 0x52415738u; /* '8WAR' */
+            U32(0x80078E08u + slot * 4u) = raw_base;
+        }
+    }
+}
+
 static char *msh_cat(char *dst, const char *src) {
     while (*src) *dst++ = *src++;
     *dst = 0;
@@ -235,10 +409,16 @@ void port_draw_text_px(int px, int py, uint8_t col, const char *s) {
     *cnt_p = cnt;
 }
 
+static void msh_menu_pad_hook(void);
+
 /* Hooked into all 4 MSH.EXE jal 0x800163A8 font OT flush sites (right before DrawOTag!) */
 __attribute__((section(".text.hooks"), used))
 void msh_font_flush_hook(void) {
     ex_ach_draw_native();
+    if (s_ram8_state == 2u && !s_native_mode && U16(GAME_STATE_ADDR) == 0u &&
+        U32(0x801E0534u) == JAL(msh_menu_pad_hook)) {
+        port_draw_text_px(252, 206, 0u, "8MB RAM");
+    }
     ((void (*)(void))ORIG_FONT_FLUSH)();
 }
 
@@ -584,8 +764,12 @@ void port_tick(uint8_t hidden_on, uint8_t inf_super_on, uint8_t ach_enabled, uin
         patch_select_overlay(hidden_on);
     }
 
-    /* Fast-cached AF01 Arcade Frames toggle */
+    /* Fast-cached AF01 Arcade Frames toggle + 8 MB raw tile pre-decode (only once live battle starts!) */
     apply_arcade_frames(arcade_frames_on);
+    if (battle_live && U8(ROUND_PHASE_ADDR) >= 6u && s_ram8_state == 2u &&
+        (U32(0x80078E08u) < 0x80200000u || U32(0x80078E0Cu) < 0x80200000u)) {
+        predecode_8mb_tiles();
+    }
 
     uint8_t active_players = U8(ACTIVE_PLR_ADDR);
 

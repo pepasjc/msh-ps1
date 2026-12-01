@@ -47,7 +47,7 @@ MAX_FRAME_TILES = 201            # MSH buf1 (0x800898b0, 32 KB) holds 210 tiles 
 
 DSM_K = 48
 DSM_PASSES = 3
-FAST_RD_RESERVE = 24 * 1024     # Reserve 24 KB for hottest msh_fast_rd tiles on T1..T3 (never cuts T0 Idle/Walk/Crouch!) so real PS1/MiSTer stays ~60 FPS!
+FAST_RD_RESERVE = 48 * 1024     # Reserve 48 KB for combat-hot (T0+T1 first) msh_fast_rd tiles (never cuts T0!) for locked ~60 FPS on real PS1/MiSTer!
 
 NAMES = [
     "PL00 Spider-Man", "PL01 Capt.America", "PL02 Hulk", "PL03 Iron Man",
@@ -160,14 +160,17 @@ def encode_fast_rdelta(tile: bytes) -> bytes:
         row = tile[r * 8 : (r + 1) * 8]
         if row != prev:
             rmask |= 1 << (15 - r)
-            bmask = 0
-            lits = bytearray()
-            for c in range(8):
-                if row[c] != prev[c]:
-                    bmask |= 1 << (7 - c)
-                    lits.append(row[c])
-            out.append(bmask)
-            out.extend(lits)
+            if not any(row):
+                out.append(0)  # bmask == 0 -> all-zero row shortcut!
+            else:
+                bmask = 0
+                lits = bytearray()
+                for c in range(8):
+                    if row[c] != prev[c]:
+                        bmask |= 1 << (7 - c)
+                        lits.append(row[c])
+                out.append(bmask)
+                out.extend(lits)
         prev = row
     struct.pack_into("<H", out, 1, rmask)
     return bytes(out)
@@ -182,10 +185,12 @@ def verify_fast_rdelta(strm: bytes, expected: bytes) -> None:
     for r in range(16):
         if rmask & (1 << (15 - r)):
             bmask = strm[p]; p += 1
-            assert bmask != 0
-            for c in range(8):
-                if bmask & (0x80 >> c):
-                    prev[c] = strm[p]; p += 1
+            if bmask == 0:
+                prev[:] = bytes(8)
+            else:
+                for c in range(8):
+                    if bmask & (0x80 >> c):
+                        prev[c] = strm[p]; p += 1
         dec[r * 8 : (r + 1) * 8] = prev
     assert p == len(strm) and bytes(dec) == expected
 
@@ -914,7 +919,39 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray) -> tuple[by
         uniq_sps, new_tiles, u_tiles, u_idx, u_freq, model_bytes, u_streams, n_fast_tiles,
     ) = res
 
-    # 6. Spend ONLY leftover slack (after MAXIMUM arcade frames are packed!) on msh_fast_rd
+    # 6. Compute combat-tier heat for EVERY unique tile (Idle/Walk/Crouch=100, Jumps/Normals=25, Specials=8, Misc=1)
+    #    and spend slack on msh_fast_rd in strict value-per-byte order (highest combat_heat / extra_bytes first)!
+    TIER_W = (100, 25, 8, 1)
+    aoff_to_weight: dict[int, int] = {}
+    for gi_i, _ai_i, _ptr_pos, aoff_i in grp_entries:
+        w = TIER_W[group_tier(gi_i)]
+        if w > aoff_to_weight.get(aoff_i, 0):
+            aoff_to_weight[aoff_i] = w
+
+    entry_ntiles = [len(et) for et in entries]
+    s1_bytes = bytes(s1)
+    hw_to_eids: dict[int, list[int]] = {}
+    tile_heat = [0] * len(u_tiles)
+    for aoff_i, a_i in anims.items():
+        w = aoff_to_weight.get(aoff_i, 1)
+        hws = target_hws.get(aoff_i)
+        if hws is None:
+            hws = [kf[1] for kf in a_i["kfs"]]
+        for hw in hws:
+            if hw == 0:
+                continue
+            eids = hw_to_eids.get(hw)
+            if eids is None:
+                parsed = try_parse_s1_desc(s1_bytes, hw * 2, len(entries), entry_ntiles)
+                eids = [pt[2] for pt in parsed[2]] if parsed is not None else []
+                hw_to_eids[hw] = eids
+            for eid in eids:
+                for tb in entries[eid]:
+                    tile_heat[u_idx[tb]] += w
+    for i in range(len(u_tiles)):
+        if tile_heat[i] == 0:
+            tile_heat[i] = u_freq[i]
+
     budget = max(0, max_allowed - cdx_sz)
     if budget > 0:
         rem_cands = []
@@ -924,20 +961,20 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray) -> tuple[by
             rd_s = encode_fast_rdelta(t)
             extra_total = (len(rd_s) - len(u_streams[i])) * u_freq[i]
             if 0 < extra_total <= budget:
-                rem_cands.append((extra_total / (u_freq[i] ** 0.65), extra_total, i, rd_s))
-        rem_cands.sort(key=lambda x: x[0])
+                # Maximize live combat decodes saved per extra byte spent!
+                rem_cands.append((tile_heat[i] / extra_total, extra_total, i, rd_s))
+        rem_cands.sort(key=lambda x: x[0], reverse=True)
         for _, extra_total, i, rd_s in rem_cands:
             if extra_total <= budget:
                 u_streams[i] = rd_s
                 budget -= extra_total
                 n_fast_tiles += u_freq[i]
 
-    # 7. Bit-exact verification of EVERY unique tile stream (DSX + msh_fast_rd) AND rebuilt sec[0] (ON & OFF)!
+    # 7. Bit-exact verification of EVERY unique tile stream (DSM1 + msh_fast_rd) AND rebuilt sec[0] (ON & OFF)!
     verify_all_tile_streams(model_bytes, u_tiles, u_streams, label)
-    entry_ntiles = [len(et) for et in entries]
     verify_rebuilt_sec0(
         bytes(new_s0), af_records, anims, aoff_map, target_hws,
-        bytes(s1), (len(orig_s1) + (len(orig_s1) & 1)) // 2, len(entries), entry_ntiles, label,
+        s1_bytes, (len(orig_s1) + (len(orig_s1) & 1)) // 2, len(entries), entry_ntiles, label,
     )
 
     # Assemble final sec[2] and sec[3]
@@ -947,7 +984,7 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray) -> tuple[by
         new_t2.append(len(new_s3))
         for t in etiles:
             new_s3 += u_streams[u_idx[t]]
-    new_s3 += b"\x00\x00\x00\x00"
+    new_s3 += b"\xFF\x00\x00\x00"
     if len(new_s3) & 15:
         new_s3 += bytes(16 - (len(new_s3) & 15))
     new_s2 = struct.pack(f"<{len(new_t2)}I", *new_t2)
@@ -986,9 +1023,8 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray) -> tuple[by
 
 
 def main():
+    exe_only = "--exe-only" in sys.argv
     main_code, stk_code = assemble_msh_dsm()
-    D = load_cps2_68k()
-    T = np.load(CPS2_TILES_NPY)
 
     d = Disc(DISC_BIN)
     fmap = {full: (lba, sz) for full, lba, sz, fl in d.walk() if not (fl & 2)}
@@ -998,49 +1034,51 @@ def main():
     tot_slots = tot_cut_slots = tot_frames = tot_cut_frames = tot_tiles = tot_old = tot_new = 0
     tot_t0_r = tot_t0_t = 0
 
-    hdr = f"{'Character':18s} {'Slots':>11s} {'UniqF':>9s} {'T0 (Idl/Wlk)':>12s} {'sec1':>7s} {'CDX Size':>15s} {'DSX/FR':>11s}"
-    print(hdr, flush=True)
-    print("-" * len(hdr), flush=True)
-    for ci in range(12):
-        fname = f"PL{ci:02X}.CDX"
-        lba, old_sz = fmap[f"CHR/{fname}"]
-        blob = d.read(lba, old_sz)
-        new_cdx, st = restore_character(ci, blob, D, T)
-        cdx_updates[fname] = (lba, new_cdx)
-        all_stats.append((NAMES[ci], st))
-        tot_slots += st["restored_slots"]
-        tot_cut_slots += st["total_cut_slots"]
-        tot_frames += st["restored_frames"]
-        tot_cut_frames += st["total_cut_frames"]
-        tot_tiles += st["restored_tiles"]
-        tot_old += old_sz
-        tot_new += len(new_cdx)
-        tot_t0_r += st["t0_rest_sp"]
-        tot_t0_t += st["t0_tot_sp"]
-        t0_pct = 100.0 * st["t0_rest_sp"] / max(1, st["t0_tot_sp"])
+    if not exe_only:
+        D = load_cps2_68k()
+        T = np.load(CPS2_TILES_NPY)
+        hdr = f"{'Character':18s} {'Slots':>11s} {'UniqF':>9s} {'T0 (Idl/Wlk)':>12s} {'sec1':>7s} {'CDX Size':>15s} {'DSX/FR':>11s}"
+        print(hdr, flush=True)
+        print("-" * len(hdr), flush=True)
+        for ci in range(12):
+            fname = f"PL{ci:02X}.CDX"
+            lba, old_sz = fmap[f"CHR/{fname}"]
+            blob = d.read(lba, old_sz)
+            new_cdx, st = restore_character(ci, blob, D, T)
+            cdx_updates[fname] = (lba, new_cdx)
+            all_stats.append((NAMES[ci], st))
+            tot_slots += st["restored_slots"]
+            tot_cut_slots += st["total_cut_slots"]
+            tot_frames += st["restored_frames"]
+            tot_cut_frames += st["total_cut_frames"]
+            tot_tiles += st["restored_tiles"]
+            tot_old += old_sz
+            tot_new += len(new_cdx)
+            tot_t0_r += st["t0_rest_sp"]
+            tot_t0_t += st["t0_tot_sp"]
+            t0_pct = 100.0 * st["t0_rest_sp"] / max(1, st["t0_tot_sp"])
+            print(
+                f"{NAMES[ci]:18s} "
+                f"{st['restored_slots']:4d}/{st['total_cut_slots']:<4d}  "
+                f"{st['restored_frames']:3d}/{st['total_cut_frames']:<3d}  "
+                f"{st['t0_rest_sp']:2d}/{st['t0_tot_sp']:<2d} ({t0_pct:5.1f}%) "
+                f"{st['s1_sz']:6d}B "
+                f"{old_sz:6d}->{len(new_cdx):6d} "
+                f"{st['dsx_pct']:4.1f}/{st['fast_rd_pct']:4.1f}%",
+                flush=True,
+            )
+        print("-" * len(hdr), flush=True)
         print(
-            f"{NAMES[ci]:18s} "
-            f"{st['restored_slots']:4d}/{st['total_cut_slots']:<4d}  "
-            f"{st['restored_frames']:3d}/{st['total_cut_frames']:<3d}  "
-            f"{st['t0_rest_sp']:2d}/{st['t0_tot_sp']:<2d} ({t0_pct:5.1f}%) "
-            f"{st['s1_sz']:6d}B "
-            f"{old_sz:6d}->{len(new_cdx):6d} "
-            f"{st['dsx_pct']:4.1f}/{st['fast_rd_pct']:4.1f}%",
+            f"TOTAL RESTORED: {tot_slots}/{tot_cut_slots} frame slots ({100.0*tot_slots/max(1,tot_cut_slots):.1f}%), "
+            f"{tot_frames}/{tot_cut_frames} unique sprites (+{tot_tiles:,} arcade tiles), "
+            f"T0={tot_t0_r}/{tot_t0_t} ({100.0*tot_t0_r/max(1,tot_t0_t):.1f}%)",
             flush=True,
         )
-    print("-" * len(hdr), flush=True)
-    print(
-        f"TOTAL RESTORED: {tot_slots}/{tot_cut_slots} frame slots ({100.0*tot_slots/max(1,tot_cut_slots):.1f}%), "
-        f"{tot_frames}/{tot_cut_frames} unique sprites (+{tot_tiles:,} arcade tiles), "
-        f"T0={tot_t0_r}/{tot_t0_t} ({100.0*tot_t0_r/max(1,tot_t0_t):.1f}%)",
-        flush=True,
-    )
-    print(f"TOTAL 12 CDXs : {tot_old:,} -> {tot_new:,} B ({100*(tot_new/tot_old - 1):+.1f}%)", flush=True)
+        print(f"TOTAL 12 CDXs : {tot_old:,} -> {tot_new:,} B ({100*(tot_new/tot_old - 1):+.1f}%)", flush=True)
 
-    # Save exact stats JSON for reporting & audit
-    open(os.path.join(ROOT, "work", "restore_stats.json"), "w").write(
-        json.dumps([{"name": n, **s} for n, s in all_stats], indent=2)
-    )
+        open(os.path.join(ROOT, "work", "restore_stats.json"), "w").write(
+            json.dumps([{"name": n, **s} for n, s in all_stats], indent=2)
+        )
 
     exe_lba, exe_sz = fmap["MSH.EXE"]
     exe = bytearray(d.read(exe_lba, exe_sz))
@@ -1069,10 +1107,11 @@ def main():
         if len(_p) == 3:
             _syms[_p[2]] = int(_p[0], 16) & 0xFFFFFFFF
     font_hook_va = _syms["msh_font_flush_hook"]
-    print(f"[ex_ach] msh_font_flush_hook=0x{font_hook_va:08x}", flush=True)
+    cd_hook_va   = _syms["msh_cd_read_hook"]
+    print(f"[ex_ach] msh_font_flush_hook=0x{font_hook_va:08x} msh_cd_read_hook=0x{cd_hook_va:08x}", flush=True)
     assert text_end <= 0x8000DC00, f"msh_ex .text too big: 0x{text_end:08x}"
     assert len(tb) <= 4192 + 1040 + 2060, f"msh_ex .text exceeds caves: {len(tb)}"
-    assert len(db) <= 4192, f"msh_ex data too big: {len(db)}"
+    assert len(db) <= 4192 + 1024, f"msh_ex data too big: {len(db)}"
     assert data_end <= 0x8000FF80, f"msh_ex BSS overlaps MSH.EXE: 0x{data_end:08x}"
 
     if len(tb) & 3:
@@ -1106,51 +1145,69 @@ def main():
         old_w, = struct.unpack_from("<I", exe, va2off(caller))
         assert old_w == (0x0C000000 | ((0x800163A8 & 0x0FFFFFFF) >> 2)), f"unexpected @ 0x{caller:08x}: 0x{old_w:08x}"
         struct.pack_into("<I", exe, va2off(caller), 0x0C000000 | ((font_hook_va & 0x0FFFFFFF) >> 2))
+    old_cd, = struct.unpack_from("<I", exe, va2off(0x800112FC))
+    assert old_cd == (0x0C000000 | ((0x80011380 & 0x0FFFFFFF) >> 2)), f"unexpected @ 0x800112FC: 0x{old_cd:08x}"
+    struct.pack_into("<I", exe, va2off(0x800112FC), 0x0C000000 | ((cd_hook_va & 0x0FFFFFFF) >> 2))
 
     boot_lba, boot_sz = fmap["SLUS_002.57"]
     boot_exe = bytearray(d.read(boot_lba, boot_sz))
-    b_src1, b_src2 = 0x801221A0, 0x8010FFF4
-    b_stub1_va, b_stub2_va = 0x801232C0, 0x80123340
+    b_src1, b_src2, b_src3 = 0x801221A0, 0x8010FFF4, 0x80123400
+    b_stub1_va, b_stub2_va, b_stub3_va = 0x801232C0, 0x80123320, 0x80123380
     def bva2off(va: int) -> int:
         return 0x800 + (va - 0x80100000)
-    assert all(x == 0 for x in boot_exe[bva2off(b_src1) : bva2off(b_src1) + len(db)])
-    boot_exe[bva2off(b_src1) : bva2off(b_src1) + len(db)] = db
+    if len(db) & 3:
+        db += bytes(4 - (len(db) & 3))
+    d1 = db[:4192]
+    d2 = db[4192:]
+    assert all(x == 0 for x in boot_exe[bva2off(b_src1) : bva2off(b_src1) + len(d1)])
+    boot_exe[bva2off(b_src1) : bva2off(b_src1) + len(d1)] = d1
+    if d2:
+        assert all(x == 0 for x in boot_exe[bva2off(b_src3) : bva2off(b_src3) + len(d2)])
+        boot_exe[bva2off(b_src3) : bva2off(b_src3) + len(d2)] = d2
     orig_b_pc0, = struct.unpack_from("<I", boot_exe, 0x10)
+    # Chain boot copy stubs: b_stub1 (d1) -> [b_stub3 (d2)] -> [b_stub2 (c3)] -> orig_b_pc0
+    next_after_d2 = b_stub2_va if c3 else orig_b_pc0
+    next_after_d1 = b_stub3_va if d2 else next_after_d2
+    b_stub1 = build_ex.make_copy_stub(b_src1, ex_data_va, len(d1), ex_data_va + len(d1) if d2 else data_end, next_after_d1)
+    assert len(b_stub1) <= b_stub2_va - b_stub1_va
+    assert all(x == 0 for x in boot_exe[bva2off(b_stub1_va) : bva2off(b_stub1_va) + len(b_stub1)])
+    boot_exe[bva2off(b_stub1_va) : bva2off(b_stub1_va) + len(b_stub1)] = b_stub1
+    if d2:
+        b_stub3 = build_ex.make_copy_stub(b_src3, ex_data_va + len(d1), len(d2), data_end, next_after_d2)
+        assert len(b_stub3) <= b_src3 - b_stub3_va
+        assert all(x == 0 for x in boot_exe[bva2off(b_stub3_va) : bva2off(b_stub3_va) + len(b_stub3)])
+        boot_exe[bva2off(b_stub3_va) : bva2off(b_stub3_va) + len(b_stub3)] = b_stub3
     if c3:
         assert all(x == 0 for x in boot_exe[bva2off(b_src2) : bva2off(b_src2) + len(c3)])
         boot_exe[bva2off(b_src2) : bva2off(b_src2) + len(c3)] = c3
-        b_stub1 = build_ex.make_copy_stub(b_src1, ex_data_va, len(db), data_end, b_stub2_va)
         b_stub2 = build_ex.make_copy_stub(b_src2, ex_text_va + len(c1) + len(c2), len(c3), text_end, orig_b_pc0)
-        assert len(b_stub1) <= b_stub2_va - b_stub1_va
-        assert all(x == 0 for x in boot_exe[bva2off(b_stub1_va) : bva2off(b_stub2_va) + len(b_stub2)])
-        boot_exe[bva2off(b_stub1_va) : bva2off(b_stub1_va) + len(b_stub1)] = b_stub1
+        assert len(b_stub2) <= b_stub3_va - b_stub2_va
+        assert all(x == 0 for x in boot_exe[bva2off(b_stub2_va) : bva2off(b_stub2_va) + len(b_stub2)])
         boot_exe[bva2off(b_stub2_va) : bva2off(b_stub2_va) + len(b_stub2)] = b_stub2
-    else:
-        b_stub1 = build_ex.make_copy_stub(b_src1, ex_data_va, len(db), data_end, orig_b_pc0)
-        assert all(x == 0 for x in boot_exe[bva2off(b_stub1_va) : bva2off(b_stub1_va) + len(b_stub1)])
-        boot_exe[bva2off(b_stub1_va) : bva2off(b_stub1_va) + len(b_stub1)] = b_stub1
     struct.pack_into("<I", boot_exe, 0x10, b_stub1_va)
 
     os.makedirs(BUILD_DIR, exist_ok=True)
     out_bin = os.path.join(BUILD_DIR, "msh_restored.bin")
     out_cue = os.path.join(BUILD_DIR, "msh_restored.cue")
-    shutil.copy2(DISC_BIN, out_bin)
-    cue_txt = open(DISC_CUE, "r", encoding="utf-8").read().replace("msh.bin", "msh_restored.bin")
-    open(out_cue, "w", encoding="utf-8").write(cue_txt)
+    if not exe_only:
+        shutil.copy2(DISC_BIN, out_bin)
+        cue_txt = open(DISC_CUE, "r", encoding="utf-8").read().replace("msh.bin", "msh_restored.bin")
+        open(out_cue, "w", encoding="utf-8").write(cue_txt)
 
     with open(out_bin, "r+b") as f:
         psx_disc.write_file_sectors(f, boot_lba, bytes(boot_exe))
         psx_disc.write_file_sectors(f, exe_lba, bytes(exe))
-        dir_updates = {}
-        for fname, (lba, new_cdx) in cdx_updates.items():
-            _, old_sz = fmap[f"CHR/{fname}"]
-            assert len(new_cdx) <= ((old_sz + 0x7FF) & ~0x7FF), f"{fname} grew past disc sector span!"
-            psx_disc.write_file_sectors(f, lba, new_cdx)
-            dir_updates[fname] = (lba, len(new_cdx))
-        chr_lba, chr_sz = psx_disc.find_dir_lba(f, "CHR")
-        n_dir = psx_disc.update_dir_entries(f, chr_lba, chr_sz, dir_updates)
-        assert n_dir == len(dir_updates)
-    print(f"[done] Built {out_bin} ({tot_slots} frame slots / {tot_frames} unique sprites, +{tot_tiles:,} arcade tiles, 0 errors!)", flush=True)
+        if cdx_updates:
+            dir_updates = {}
+            for fname, (lba, new_cdx) in cdx_updates.items():
+                _, old_sz = fmap[f"CHR/{fname}"]
+                assert len(new_cdx) <= ((old_sz + 0x7FF) & ~0x7FF), f"{fname} grew past disc sector span!"
+                psx_disc.write_file_sectors(f, lba, new_cdx)
+                dir_updates[fname] = (lba, len(new_cdx))
+            chr_lba, chr_sz = psx_disc.find_dir_lba(f, "CHR")
+            n_dir = psx_disc.update_dir_entries(f, chr_lba, chr_sz, dir_updates)
+            assert n_dir == len(dir_updates)
+    print(f"[done] Built {out_bin} ({'exe-only' if exe_only else f'{tot_slots} frame slots / {tot_frames} unique sprites, +{tot_tiles:,} arcade tiles'}, 0 errors!)", flush=True)
 
 
 if __name__ == "__main__":
