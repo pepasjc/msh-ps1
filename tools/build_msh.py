@@ -1,6 +1,5 @@
-"""Build Marvel Super Heroes (PS1, USA SLUS_002.57 + MSH.EXE) DSM1 / restored disc image.
+"""Build Marvel Super Heroes (PS1, USA SLUS_002.57 + MSH.EXE) DSM1 disc image.
 
-Milestone 1:
   - Replaces both stock 16-mode row-delta sprite decoders (0x800451ec, 0x80045368)
     and the 16 row-mode helper functions (0x8004788c..0x80047b0c) with our fast
     in-place DSM1 decoder (asm/msh_dsm.S) + compact stock fallback for non-DSM1 CDXs.
@@ -9,28 +8,30 @@ Milestone 1:
     and slashing CD-ROM battle load times while maintaining 60 FPS!
 """
 from __future__ import annotations
-import os, sys, struct, shutil, subprocess, json
+
+import os
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
 import numpy as np
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-sys.path.insert(0, os.path.join(ROOT, "tools"))
-sys.path.insert(0, os.path.join(ROOT, "common"))
-sys.path.insert(0, os.path.join(ROOT, "common", "dsp"))
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
 
-from iso import Disc
-import psx_disc
-import dsm as DSM
-import nsp_mid as XM
+import paths
+from pepa.core import config
+from pepa.disc.iso import Disc
+from pepa.disc.iso9660 import IsoImage, prepare_output
+from pepa.engines.capcom_dsp import dsm as DSM
+from pepa.engines.capcom_dsp import nsp_mid as XM
 
-PATHS = json.load(open(os.path.join(ROOT, "local_paths.json")))
-GCC = PATHS["mips"] + "gcc.exe"
-LD = PATHS["mips"] + "ld.exe"
-OBJCOPY = PATHS["mips"] + "objcopy.exe"
-
-DISC_BIN = os.path.join(ROOT, "disc", "msh.bin")
-DISC_CUE = os.path.join(ROOT, "disc", "msh.cue")
-CACHE_DIR = os.path.join(ROOT, "work", "dsm_cache")
-BUILD_DIR = os.path.join(ROOT, "build")
+DISC_BIN = str(paths.IMAGE_BIN)
+DISC_CUE = str(paths.IMAGE_CUE)
+CACHE_DIR = str(paths.WORK / "dsm_cache")
+BUILD_DIR = str(paths.BUILD)
 
 T_ADDR = 0x80010000
 DEC_MAIN_VA = 0x800451EC
@@ -53,7 +54,7 @@ def decode_msh_tile(buf: bytes, off: int, prev_row: bytes) -> tuple[bytes, int, 
                 if mask & (0x80 >> b):
                     prev[b] = buf[p]; p += 1
         flags = (flags << 1) & 0xFFFF
-        out[r*8 : r*8+8] = prev
+        out[r * 8 : r * 8 + 8] = prev
     return bytes(out), p, bytes(prev)
 
 
@@ -231,7 +232,6 @@ def encode_msh_sec23_dsm(idx: int, s0: bytes, s1: bytes, s2: bytes, s3: bytes, u
         for t in etiles:
             new_s3 += u_streams[uniq[t]]
     new_s3 += b"\x00\x00\x00\x00"
-    # Pad sec[3] to 16-byte alignment (matches stock CDX section alignment)
     if len(new_s3) & 15:
         new_s3 += bytes(16 - (len(new_s3) & 15))
 
@@ -266,22 +266,25 @@ def rebuild_cdx(blob: bytes, repl: dict[int, bytes]) -> bytes:
 
 
 def assemble_msh_dsm() -> tuple[bytes, bytes]:
-    src = os.path.join(ROOT, "asm", "msh_dsm.S")
-    obj = os.path.join(ROOT, "work", "msh_dsm.o")
-    ld_s = os.path.join(ROOT, "work", "msh_dsm.ld")
-    elf = os.path.join(ROOT, "work", "msh_dsm.elf")
-    b_main = os.path.join(ROOT, "work", "msh_dsm_main.bin")
-    b_stk = os.path.join(ROOT, "work", "msh_dsm_stock.bin")
+    mips = config.mips_prefix()
+    gcc, ld, objcopy = mips + "gcc", mips + "ld", mips + "objcopy"
+    paths.WORK.mkdir(parents=True, exist_ok=True)
+    src = str(paths.ASM / "msh_dsm.S")
+    obj = str(paths.WORK / "msh_dsm.o")
+    ld_s = str(paths.WORK / "msh_dsm.ld")
+    elf = str(paths.WORK / "msh_dsm.elf")
+    b_main = str(paths.WORK / "msh_dsm_main.bin")
+    b_stk = str(paths.WORK / "msh_dsm_stock.bin")
     open(ld_s, "w").write(f"""
 SECTIONS {{
   .text.main 0x{DEC_MAIN_VA:08x} : {{ *(.text.main) }}
   .text.stock 0x{DEC_STOCK_VA:08x} : {{ *(.text.stock) }}
 }}
 """)
-    subprocess.run([GCC, "-c", "-march=r3000", "-EL", "-G0", src, "-o", obj], check=True)
-    subprocess.run([LD, "-T", ld_s, obj, "-o", elf], check=True)
-    subprocess.run([OBJCOPY, "-O", "binary", "-j", ".text.main", elf, b_main], check=True)
-    subprocess.run([OBJCOPY, "-O", "binary", "-j", ".text.stock", elf, b_stk], check=True)
+    subprocess.run([gcc, "-c", "-march=r3000", "-EL", "-G0", src, "-o", obj], check=True)
+    subprocess.run([ld, "-T", ld_s, obj, "-o", elf], check=True)
+    subprocess.run([objcopy, "-O", "binary", "-j", ".text.main", elf, b_main], check=True)
+    subprocess.run([objcopy, "-O", "binary", "-j", ".text.stock", elf, b_stk], check=True)
     main_code = open(b_main, "rb").read()
     stk_code = open(b_stk, "rb").read()
     print(f"[asm] msh_dsm_main: {len(main_code)} B (max {DEC_MAIN_MAX} B) | msh_dsm_stock: {len(stk_code)} B (max {DEC_STOCK_MAX} B)")
@@ -316,36 +319,41 @@ def main():
         tot_old += old_sz; tot_new += len(new_cdx)
         print(f"  {fname}: {old_sz:6d} -> {len(new_cdx):6d} B (-{100*(1-len(new_cdx)/old_sz):4.1f}%, saves {old_sz-len(new_cdx):6d} B)")
     print(f"  TOTAL 12 CDXs: {tot_old:,} -> {tot_new:,} B (-{100*(1-tot_new/tot_old):.1f}%, saves {tot_old-tot_new:,} B!)")
+    d.close()
 
     # 2. Patch MSH.EXE
     exe_lba, exe_sz = fmap["MSH.EXE"]
-    exe = bytearray(d.read(exe_lba, exe_sz))
+    with Disc(DISC_BIN) as rd:
+        exe = bytearray(rd.read(exe_lba, exe_sz))
+
     def va2off(va: int) -> int:
         return 0x800 + (va - T_ADDR)
+
     exe[va2off(DEC_MAIN_VA) : va2off(DEC_MAIN_VA) + len(main_code)] = main_code
     exe[va2off(DEC_STOCK_VA) : va2off(DEC_STOCK_VA) + len(stk_code)] = stk_code
-    # Patch caller 0x800468c4: jal 0x80045368 -> jal 0x800451fc
     old_jal, = struct.unpack_from("<I", exe, va2off(DEC_BUF0_CALLER))
     assert old_jal == (0x0C000000 | ((0x80045368 & 0x0FFFFFFF) >> 2)), f"unexpected 0x{old_jal:08x}"
     struct.pack_into("<I", exe, va2off(DEC_BUF0_CALLER), 0x0C000000 | ((DEC_BUF0_VA & 0x0FFFFFFF) >> 2))
 
     # 3. Write build/msh_dsm.bin + .cue
-    os.makedirs(BUILD_DIR, exist_ok=True)
-    out_bin = os.path.join(BUILD_DIR, "msh_dsm.bin")
-    out_cue = os.path.join(BUILD_DIR, "msh_dsm.cue")
-    shutil.copy2(DISC_BIN, out_bin)
-    cue_txt = open(DISC_CUE, "r", encoding="utf-8").read().replace("msh.bin", "msh_dsm.bin")
-    open(out_cue, "w", encoding="utf-8").write(cue_txt)
+    paths.BUILD.mkdir(parents=True, exist_ok=True)
+    out_bin = str(paths.BUILD / "msh_dsm.bin")
+    out_cue = str(paths.BUILD / "msh_dsm.cue")
+    prepare_output(DISC_BIN, out_bin, fresh=True)
+    cue_txt = Path(DISC_CUE).read_text(encoding="utf-8").replace("msh.bin", "msh_dsm.bin")
+    Path(out_cue).write_text(cue_txt, encoding="utf-8")
 
-    with open(out_bin, "r+b") as f:
-        psx_disc.write_file_sectors(f, exe_lba, bytes(exe))
+    iso = IsoImage(out_bin, writable=True)
+    try:
+        iso.write_sectors(exe_lba, bytes(exe), eof=True, zero_tail=True)
         dir_updates = {}
         for fname, (lba, new_cdx) in cdx_updates.items():
-            psx_disc.write_file_sectors(f, lba, new_cdx)
+            iso.write_sectors(lba, new_cdx, eof=True, zero_tail=True)
             dir_updates[fname] = (lba, len(new_cdx))
-        chr_lba, chr_sz = psx_disc.find_dir_lba(f, "CHR")
-        n_dir = psx_disc.update_dir_entries(f, chr_lba, chr_sz, dir_updates)
+        n_dir = iso.update_dir_entries("CHR", dir_updates)
         assert n_dir == len(dir_updates)
+    finally:
+        iso.close()
     print(f"[done] Built {out_bin} (12 CDXs updated, MSH.EXE patched!)")
 
 

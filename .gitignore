@@ -16,10 +16,12 @@
 
 __pycache__/
 *.pyc
+.venv/
 
-# Machine-specific tool paths (see local_paths.example.json)
+# Machine-specific tool paths
 /local_paths.json
 
-# Test screenshots
+# Test screenshots (game content; pixel hashes live in tests/expected.json)
+tests/golden/*.png
 tools/**/*.png
 common/**/*.png

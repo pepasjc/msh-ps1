@@ -1,0 +1,18 @@
+[project]
+name = "msh-ps1"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["pepa-tools[dsp]"]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+pepa-tools = { path = "C:/projects/pepa-tools", editable = true }
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# layers, fixtures and --update-goldens come from pepa's pytest plugin (pepa-tools docs/testing.md)

@@ -5,6 +5,10 @@
  * - Live Arcade Frames ON/OFF toggle (AF01) with 1-check battle fast path
  */
 #include "ex_ach.h"
+/* psx_osd.h already typedefs int8_t..uint32_t; guard GCC's freestanding stdint.h */
+#define _GCC_WRAP_STDINT_H
+#define _GCC_STDINT_H
+#include "psx_ram8.h"
 
 #define ORIG_PUTDISPENV  0x8005EE04u
 #define ORIG_FONT_FLUSH  0x800163A8u
@@ -170,19 +174,26 @@ static uint8_t  s_run_gems;
 static uint8_t  s_run_hypers;
 static uint8_t  s_in_arcade_run;
 
-/* ================================================================ 8 MB RAM Mode (xvsf/mvc Safe Probe) */
+/* ================================================================ 8 MB RAM Mode (48-Slot LRU + Hot-Pin Cache & Raw Tiles) */
 #define RAM8_CD_HDR    0x80200000u
 #define RAM8_CD_BASE   0x80201000u
-#define RAM8_CD_END    0x80480000u
-#define RAM8_RAW_P1    0x80480000u
-#define RAM8_RAW_P2    0x80630000u
-#define RAM8_RAW_SIZE  0x001B0000u /* 1.69 MB per fighter (ends at 0x807E0000: 128 KB safe below 8MB stack!) */
-#define RAM8_CD_MAX    12u
-#define RAM8_CD_MAGIC  0x3848534Du /* "MSH8" */
+#define RAM8_CD_END    0x80520000u /* 3,272,704 B (3.12 MB) CD RAM cache! */
+#define RAM8_PIN_MIN   0x80370000u /* Up to 1.69 MB pinned (SELECT/*), >= 1.43 MB dynamic LRU */
+#define RAM8_RAW_P1    0x80520000u
+#define RAM8_RAW_P2    0x80680000u
+#define RAM8_RAW_SIZE  0x00160000u /* 1,441,792 B/fighter (max PL08=1,354,748 B); ends at 0x807E0000 (128 KB safe!) */
+#define RAM8_CD_MAX    48u
+#define RAM8_CD_MAGIC  0x3948534Du /* "MSH9" */
 #define ORIG_CD_READ   0x80011380u
 
-typedef struct { uint32_t msf, size, addr, sum; } ram8_cd_ent_t;
-typedef struct { uint32_t magic, cur, cnt, hits; ram8_cd_ent_t e[RAM8_CD_MAX]; } ram8_cd_hdr_t;
+typedef struct {
+    uint32_t msf, size, addr, sum, tick, pinned;
+} ram8_cd_ent_t;
+
+typedef struct {
+    uint32_t magic, dyn_hi, pin_lo, cnt, hits, tick;
+    ram8_cd_ent_t e[RAM8_CD_MAX];
+} ram8_cd_hdr_t;
 
 static volatile uint32_t s_ram8_probe_word;
 static uint8_t s_ram8_state;   /* 0 = unprobed, 1 = 2 MB, 2 = 8 MB */
@@ -191,27 +202,7 @@ static uint8_t s_ram8_inited;  /* 0 = fresh boot -> invalidate upper RAM cache o
 __attribute__((noinline))
 static uint8_t msh_has_8mb(void) {
     if (s_ram8_state != 0u) return (uint8_t)(s_ram8_state == 2u);
-    *(volatile uint32_t *)0x1F801060u = 0x0B88u; /* BIOS RAM_SIZE = 8 MB window */
-    const volatile uint32_t *c_lo = (const volatile uint32_t *)ORIG_CD_READ;
-    const volatile uint32_t *c_hi = (const volatile uint32_t *)(ORIG_CD_READ + 0x200000u);
-    int i;
-    for (i = 0; i < 32 && c_lo[i] == c_hi[i]; i++) ;
-    if (i == 32) {
-        s_ram8_state = 1u;
-        return 0u;
-    }
-    volatile uint32_t *lo = &s_ram8_probe_word;
-    uint32_t l = *lo, pat = ~l;
-    int ok = 1;
-    for (int k = 1; k < 4 && ok; k++) {
-        volatile uint32_t *hi = (volatile uint32_t *)((uint32_t)lo + (uint32_t)k * 0x200000u);
-        uint32_t keep = *hi;
-        *hi = pat;
-        (void)*(volatile uint32_t *)0xBFC00000u;
-        if (*hi != pat || *lo != l) ok = 0;
-        *lo = l;
-        *hi = keep;
-    }
+    int ok = psx_probe_8mb_default(&s_ram8_probe_word);
     s_ram8_state = ok ? 2u : 1u;
     return (uint8_t)(ok != 0);
 }
@@ -232,18 +223,54 @@ static void ram8_wcopy(uint32_t dst, uint32_t src, uint32_t nbytes) {
     while (n--) *d++ = *s++;
 }
 
+static uint32_t ram8_bcd2u(uint32_t b) {
+    return ((b >> 4) * 10u) + (b & 15u);
+}
+
+static uint32_t ram8_msf_to_lba150(uint32_t msf) {
+    uint32_t m = ram8_bcd2u(msf & 0xFFu);
+    uint32_t s = ram8_bcd2u((msf >> 8) & 0xFFu);
+    uint32_t f = ram8_bcd2u((msf >> 16) & 0xFFu);
+    return (m * 60u + s) * 75u + f;
+}
+
 __attribute__((noinline))
 static ram8_cd_hdr_t *ram8_hdr(void) {
     ram8_cd_hdr_t *h = (ram8_cd_hdr_t *)RAM8_CD_HDR;
     if (!s_ram8_inited || h->magic != RAM8_CD_MAGIC) {
-        h->magic = RAM8_CD_MAGIC;
-        h->cur   = RAM8_CD_BASE;
-        h->cnt   = 0u;
-        h->hits  = 0u;
-        for (uint32_t i = 0u; i < RAM8_CD_MAX; i++) h->e[i].size = 0u;
+        h->magic  = RAM8_CD_MAGIC;
+        h->dyn_hi = RAM8_CD_BASE;
+        h->pin_lo = RAM8_CD_END;
+        h->cnt    = 0u;
+        h->hits   = 0u;
+        h->tick   = 0u;
         s_ram8_inited = 1u;
     }
     return h;
+}
+
+__attribute__((noinline))
+static int ram8_evict_lru(ram8_cd_hdr_t *h) {
+    uint32_t ev = RAM8_CD_MAX;
+    uint32_t best_tick = 0xFFFFFFFFu;
+    for (uint32_t i = 0u; i < h->cnt; i++) {
+        if (!h->e[i].pinned && h->e[i].tick < best_tick) {
+            best_tick = h->e[i].tick;
+            ev = i;
+        }
+    }
+    if (ev >= h->cnt) return 0;
+    uint32_t ev_sz = h->e[ev].size;
+    for (uint32_t i = ev + 1u; i < h->cnt; i++) {
+        if (!h->e[i].pinned) {
+            ram8_wcopy(h->e[i].addr - ev_sz, h->e[i].addr, h->e[i].size);
+            h->e[i].addr -= ev_sz;
+        }
+        ram8_wcopy((uint32_t)&h->e[i - 1u], (uint32_t)&h->e[i], sizeof(ram8_cd_ent_t));
+    }
+    h->cnt--;
+    h->dyn_hi -= ev_sz;
+    return 1;
 }
 
 static void psx_flush_cache(void);
@@ -263,29 +290,46 @@ uint32_t msh_cd_read_hook(void *dst) {
         return ((uint32_t (*)(void *))ORIG_CD_READ)(dst);
     }
     ram8_cd_hdr_t *h = ram8_hdr();
-    for (uint32_t i = 0u; i < RAM8_CD_MAX; i++) {
-        if (h->e[i].size == nb && h->e[i].msf == msf && ram8_wsum(h->e[i].addr, nb) == h->e[i].sum) {
-            ram8_wcopy(d, h->e[i].addr, nb);
-            psx_flush_cache();
-            h->hits++;
-            return nb;
+    for (uint32_t i = 0u; i < h->cnt; i++) {
+        if (h->e[i].size == nb && h->e[i].msf == msf) {
+            if (ram8_wsum(h->e[i].addr, nb) == h->e[i].sum) {
+                h->e[i].tick = ++h->tick;
+                ram8_wcopy(d, h->e[i].addr, nb);
+                psx_flush_cache();
+                h->hits++;
+                return nb;
+            }
+            /* Upper RAM corrupted: reset cache cleanly before re-reading from CD */
+            h->dyn_hi = RAM8_CD_BASE;
+            h->pin_lo = RAM8_CD_END;
+            h->cnt    = 0u;
+            break;
         }
     }
     uint32_t got = ((uint32_t (*)(void *))ORIG_CD_READ)(dst);
     if (got == nb && nb <= (RAM8_CD_END - RAM8_CD_BASE)) {
-        if (h->cur + nb > RAM8_CD_END || h->cnt >= RAM8_CD_MAX) {
-            h->cur = RAM8_CD_BASE;
-            h->cnt = 0u;
-            for (uint32_t i = 0u; i < RAM8_CD_MAX; i++) h->e[i].size = 0u;
+        uint32_t lba150 = ram8_msf_to_lba150(msf);
+        /* Pin hot Character Select & Mode Select files (SELECT/*: LBA 2470..3300 -> +150 = 2620..3450) */
+        uint32_t want_pin = (lba150 >= 2620u && lba150 <= 3450u && h->pin_lo >= RAM8_PIN_MIN + nb) ? 1u : 0u;
+        while (h->cnt >= RAM8_CD_MAX || h->dyn_hi + nb > h->pin_lo) {
+            if (!ram8_evict_lru(h)) return got;
         }
-        uint32_t a = h->cur;
-        h->cur += nb;
+        uint32_t a;
+        if (want_pin) {
+            h->pin_lo -= nb;
+            a = h->pin_lo;
+        } else {
+            a = h->dyn_hi;
+            h->dyn_hi += nb;
+        }
         ram8_wcopy(a, d, nb);
         ram8_cd_ent_t *e = &h->e[h->cnt++];
-        e->msf  = msf;
-        e->size = nb;
-        e->addr = a;
-        e->sum  = ram8_wsum(a, nb);
+        e->msf    = msf;
+        e->size   = nb;
+        e->addr   = a;
+        e->sum    = ram8_wsum(a, nb);
+        e->tick   = ++h->tick;
+        e->pinned = want_pin;
     }
     return got;
 }

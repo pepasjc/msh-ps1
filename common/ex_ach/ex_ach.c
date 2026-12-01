@@ -98,64 +98,16 @@ void ex_ach_totals(uint32_t *out_cnt, uint32_t *out_pts, uint32_t *out_max_pts) 
 
 static void handle_ui_input(uint16_t pad, uint16_t nw) {
     /* EX Options & Achievements are accessed exclusively from the Main Menu (no mid-battle overlay). */
-    if (port_native_menu_active()) {
-        g_ui_mode = 0u;
-        return;
-    }
-    if (g_ui_mode == 0u) return;
-
-    uint16_t dir = pad & (PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT);
-    uint16_t act = nw;
-    if (dir && !(nw & dir)) {
-        if (++g_rep_cnt >= 16u) {
-            g_rep_cnt = 11u;
-            act |= dir;
-        }
-    } else {
-        g_rep_cnt = 0u;
-    }
-
-    if (g_ui_mode == 1u) {
-        const uint8_t max_row = 5u;
-        if (act & PAD_UP)   g_ex_sel = (g_ex_sel == 0u) ? max_row : (uint8_t)(g_ex_sel - 1u);
-        if (act & PAD_DOWN) g_ex_sel = (g_ex_sel >= max_row) ? 0u : (uint8_t)(g_ex_sel + 1u);
-        if (nw & PAD_TRI) { g_ui_mode = 0u; return; }
-        if (nw & (PAD_LEFT | PAD_RIGHT | PAD_CROSS | PAD_CIR)) {
-            if (g_ex_sel < 5u) g_opts[g_ex_sel] ^= 1u;
-            else g_ui_mode = 0u;
-        }
-    }
+    (void)pad;
+    (void)nw;
+    g_ui_mode = 0u;
 }
 
 #ifdef EX_NATIVE_OSD
 /* Zero-stall native OT font rendering (called right before DrawOTag: 0 DrawSync, 0 GP0 PIO!) */
 void ex_ach_draw_native(void) {
-    /* Fast idle early-out: 3 byte checks (~8 CPU cycles) when nothing to draw! */
-    if (!g_ui_mode && !g_pop_active && !g_opts[EX_OPT_FPS]) return;
-
-    if (g_ui_mode == 1u) {
-        static const char *const labels[6] = {
-            "ARCADE FRAMES",
-            "HIDDEN CHARS",
-            "INFINITE SUPER",
-            "ACH POPUPS",
-            "FPS METER",
-            "CLOSE MENU"
-        };
-        port_draw_text_px(136, 48, 0u, "EX OPTIONS");
-        for (uint8_t i = 0u; i < 6u; i++) {
-            int py = 68 + (int)i * 14;
-            uint8_t lc = (g_ex_sel == i) ? 2u : 0u;
-            port_draw_text_px(88, py, lc, labels[i]);
-            if (i < 5u) {
-                uint8_t v = g_opts[i];
-                port_draw_text_px(232, py, v ? 0u : 3u, "ON");
-                port_draw_text_px(264, py, v ? 3u : 0u, "OFF");
-            }
-        }
-        port_draw_text_px(96, 162, 5u, "X:TOGGLE  TRI:CLOSE");
-        return;
-    }
+    /* Fast idle early-out: 2 byte checks (~6 CPU cycles) when nothing to draw! */
+    if (!g_pop_active && !g_opts[EX_OPT_FPS]) return;
 
     /* XvSF / MVC-style lightweight 2-line centered native popup (NO box, NO DrawSync!) */
     if (g_pop_active && g_opts[EX_OPT_POPUPS]) {
