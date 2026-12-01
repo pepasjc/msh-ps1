@@ -30,8 +30,8 @@ sys.path.insert(0, os.path.join(ROOT, "common", "dsp"))
 
 from iso import Disc
 import psx_disc
-import dsh as DSH
-import dsx as DSX
+import dsm as DSM
+import nsp_mid as XM
 from build_msh import (
     DISC_BIN, DISC_CUE, BUILD_DIR, T_ADDR,
     DEC_MAIN_VA, DEC_BUF0_VA, DEC_BUF0_CALLER, DEC_STOCK_VA,
@@ -45,9 +45,9 @@ CDX_SLOT_MAX = 0x78C00 - 0x400   # 493,568 B (1 KB margin inside stock 0x78c00 s
 SEC1_MAX_BYTES = 0x1FFE0         # 131,040 B (true unsigned u16 halfword limit: 0xFFF0 * 2)
 MAX_FRAME_TILES = 201            # MSH buf1 (0x800898b0, 32 KB) holds 210 tiles max; keep 9-tile margin
 
-DSX_K = 128
-DSX_C1 = 192
-DSX_PASSES = 3
+DSM_K = 48
+DSM_PASSES = 3
+FAST_RD_RESERVE = 24 * 1024     # Reserve 24 KB for hottest msh_fast_rd tiles on T1..T3 (never cuts T0 Idle/Walk/Crouch!) so real PS1/MiSTer stays ~60 FPS!
 
 NAMES = [
     "PL00 Spider-Man", "PL01 Capt.America", "PL02 Hulk", "PL03 Iron Man",
@@ -278,57 +278,47 @@ def dsx_ref_decode_tile(model: np.ndarray, strm: np.ndarray, runs: np.ndarray, o
                 UL = rb[x - 1]
 
 
-def build_dsx_streams(u_tiles: list[bytes], K: int = DSX_K, C1: int = DSX_C1, passes: int = DSX_PASSES):
-    """Train a DSX (DSH1 + 4-bit LUT) model and encode all unique 128-byte tiles.
-    Returns (model_bytes_4b_aligned, u_streams) where each stream is [u8 len][dsx_bits] or [0][fast_rd].
+def build_dsm1_streams(u_tiles: list[bytes], K: int = DSM_K, passes: int = DSM_PASSES):
+    """Train a DSM1 (K=48) model and encode all unique 128-byte tiles.
+    Returns (model_bytes_4b_aligned, u_streams) where each stream is [u8 len][dsm_bits] or [0][fast_rd].
+    Matches our locked-60-FPS asm/msh_dsm.S (DSM1 + alignment-safe msh_fast_rd)!
     """
-    data = [DSH.tile_ctx(t, 8) + (16,) for t in u_tiles]
-    model_dsh, lens, codes, tabs, choices, _ntab, _nc1 = DSH.build_model(data, K=K, C1=C1, passes=passes)
-
-    classes, tables, tofs, recs, rec_lo, _rec_hi = DSX.records(model_dsh)
-    m1 = DSX.O_TOFS + 2 * tables
-    model = bytearray(model_dsh[:m1]) + bytes(16 * tables) + model_dsh[m1:rec_lo]
-    ntofs = [0] * tables
-    for t in sorted(range(tables), key=lambda t: tofs[t]):
-        cnt, sym = recs[t]
-        lt, k4, s4 = DSX.lut(cnt, sym)
-        lo = m1 + 16 * (tables - 1 - t)
-        model[lo : lo + 16] = lt
-        model += bytes((k4, s4)) + bytes(reversed(cnt + [0] * (DSX.MAXLEN - len(cnt)))) + sym
-        ntofs[t] = len(model) - len(sym)
-    struct.pack_into("<%dH" % tables, model, DSX.O_TOFS, *ntofs)
-    struct.pack_into("<H", model, 8, classes | 0x8000)
-    assert len(model) < 0x10000, f"DSX model overflow: {len(model)}"
+    data = [XM.tile_ctx(t, 8) + (8,) for t in u_tiles]
+    model_raw, tmap, lens, codes, choices, _hist = DSM.build_model(data, K=K, passes=passes)
+    model = bytearray(model_raw)
     if len(model) & 3:
         model += bytes(4 - (len(model) & 3))
 
-    empty_tail = np.empty(0, np.int64)
     out_buf = np.empty(512, np.uint8)
     u_streams: list[bytes] = []
     for i in range(len(u_tiles)):
-        S = data[i][0]
-        n = int(DSH.enc_tile(S, 0, 0, empty_tail, tabs[i], lens, codes, DSH.R16, choices[i], out_buf))
+        S, c, W = data[i]
+        n = int(DSM.emit(S, W, tmap[c], choices[i], DSM.R, lens, codes, out_buf))
         if 1 <= n <= 255:
             u_streams.append(bytes([n]) + out_buf[:n].tobytes())
         else:
-            # Rare >255B stream falls back cleanly to alignment-safe msh_fast_rd
             u_streams.append(encode_fast_rdelta(u_tiles[i]))
     return bytes(model), u_streams
 
 
 def verify_all_tile_streams(model_bytes: bytes, u_tiles: list[bytes], u_streams: list[bytes], label: str) -> None:
-    """Verify EVERY unique tile stream (both DSX and msh_fast_rd) decodes bit-for-bit identical."""
-    m_arr = np.frombuffer(model_bytes, np.uint8)
+    """Verify EVERY unique tile stream (both DSM1 and msh_fast_rd) decodes bit-for-bit identical."""
+    buf = bytearray(model_bytes)
+    offs = []
+    for strm in u_streams:
+        offs.append(len(buf))
+        buf += strm
+    buf += b"\x00\x00\x00\x00"
+    mem = np.frombuffer(buf, np.uint8)
     ver_out = np.zeros(128, np.uint8)
-    for i, (tile, strm) in enumerate(zip(u_tiles, u_streams)):
+    for i, (tile, strm, off) in enumerate(zip(u_tiles, u_streams, offs)):
         if strm[0] == 0:
             verify_fast_rdelta(strm, tile)
         else:
             slen = strm[0]
             assert len(strm) == 1 + slen
-            s_arr = np.frombuffer(strm[1:] + b"\x00\x00\x00\x00", np.uint8)
-            dsx_ref_decode_tile(m_arr, s_arr, DSH.R16, ver_out)
-            assert ver_out.tobytes() == tile, f"{label} DSX tile {i} round-trip mismatch!"
+            DSM.ref_decode(mem, off + 1, 128, 0, ver_out)
+            assert ver_out.tobytes() == tile, f"{label} DSM1 tile {i} round-trip mismatch!"
 
 
 def parse_ps1_sec0_full(s0: bytes):
@@ -722,10 +712,10 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray) -> tuple[by
     # Sort strictly by priority tier -> group -> anim -> keyframe!
     cut_slots.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
 
-    # 4. Measure baseline DSX bytes-per-tile-ref on stock entries for accurate initial packing estimate
+    # 4. Measure baseline DSM1 bytes-per-tile-ref on stock entries for accurate initial packing estimate
     stock_u_tiles = list(stock_tile_set)
     stock_u_idx = {t: i for i, t in enumerate(stock_u_tiles)}
-    base_model, base_streams = build_dsx_streams(stock_u_tiles, K=DSX_K, C1=DSX_C1, passes=2)
+    base_model, base_streams = build_dsm1_streams(stock_u_tiles, K=DSM_K, passes=2)
     base_refs = sum(len(et) for et in stock_entries)
     base_stream_bytes = sum(len(base_streams[stock_u_idx[t]]) for et in stock_entries for t in et)
     est_bpt = base_stream_bytes / max(1, base_refs)
@@ -848,7 +838,8 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray) -> tuple[by
             est_s3 = (model_sz + int((sim_tile_refs + add_refs) * bpt) + 64 + 15) & ~15
             est_tot = other_cdx_sz + est_s0 + est_s1 + est_s2 + est_s3
 
-            if est_tot <= max_allowed - safety_pad and (len(orig_s0) + sim_s0_extra + 2) < 0xFF00:
+            limit_here = (max_allowed - safety_pad) if tier == 0 else (max_allowed - safety_pad - FAST_RD_RESERVE)
+            if est_tot <= limit_here and (len(orig_s0) + sim_s0_extra + 2) < 0xFF00:
                 selected.append(idx)
                 sim_s0_extra += add_s0
                 sim_af_cnt += 1
@@ -860,7 +851,7 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray) -> tuple[by
                     sim_grids.add(gk)
         return selected
 
-    def encode_and_measure_dsx(selected_indices: list[int], passes: int = DSX_PASSES):
+    def encode_and_measure_dsm1(selected_indices: list[int], passes: int = DSM_PASSES):
         s0_full, new_s0, s1, entries, target_hws, af_records, aoff_map, uniq_sps, new_tiles = materialize_selection(selected_indices)
         u_tiles = list({t for et in entries for t in et})
         u_idx = {t: i for i, t in enumerate(u_tiles)}
@@ -868,9 +859,9 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray) -> tuple[by
         for et in entries:
             for t in et:
                 u_freq[u_idx[t]] += 1
-        model_bytes, u_streams = build_dsx_streams(u_tiles, K=DSX_K, C1=DSX_C1, passes=passes)
+        model_bytes, u_streams = build_dsm1_streams(u_tiles, K=DSM_K, passes=passes)
 
-        # Free-win fast_rd pass: tiles where fast_rd <= DSX shrink sec[3] AND decode faster!
+        # Free-win fast_rd pass: tiles where fast_rd <= DSM1 shrink sec[3] AND decode faster!
         n_fast_free = 0
         for i, t in enumerate(u_tiles):
             if u_streams[i][0] == 0:
@@ -893,36 +884,28 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray) -> tuple[by
             uniq_sps, new_tiles, u_tiles, u_idx, u_freq, model_bytes, u_streams, n_fast_free,
         )
 
-    # 5. Iterative DSX packing: converge tightly to max_allowed so ZERO usable RAM is left on the table!
+    # 5. Iterative DSM1 packing: guarantee 100% T0 + max T1..T3 while keeping 24 KB for hottest msh_fast_rd tiles!
     sel = greedy_select(est_bpt, est_model_sz, safety_pad=512)
-    res = encode_and_measure_dsx(sel, passes=2)
+    res = encode_and_measure_dsm1(sel, passes=2)
     cdx_sz, real_bpt, real_model_sz = res[0], res[1], res[2]
 
-    # Refine once if we have >= 1500 B unused slack AND unpacked cut slots remain, OR if we overshot!
-    if cdx_sz <= max_allowed and (max_allowed - cdx_sz) >= 1500 and len(sel) < len(cut_slots):
+    if cdx_sz <= max_allowed - FAST_RD_RESERVE and (max_allowed - FAST_RD_RESERVE - cdx_sz) >= 1500 and len(sel) < len(cut_slots):
         sel2 = greedy_select(real_bpt, real_model_sz, safety_pad=256)
         if len(sel2) > len(sel):
-            res2 = encode_and_measure_dsx(sel2, passes=DSX_PASSES)
-            if res2[0] <= max_allowed:
-                sel = sel2
-                res = res2
-                cdx_sz, real_bpt, real_model_sz = res[0], res[1], res[2]
-            else:
-                sel = sel2
-                res = res2
-                cdx_sz, real_bpt, real_model_sz = res[0], res[1], res[2]
+            res2 = encode_and_measure_dsm1(sel2, passes=DSM_PASSES)
+            sel = sel2
+            res = res2
+            cdx_sz, real_bpt, real_model_sz = res[0], res[1], res[2]
     elif cdx_sz <= max_allowed:
-        # Final 3-pass DSX build on already-exact selection
-        res = encode_and_measure_dsx(sel, passes=DSX_PASSES)
+        res = encode_and_measure_dsm1(sel, passes=DSM_PASSES)
         cdx_sz, real_bpt, real_model_sz = res[0], res[1], res[2]
 
-    # Trim cleanly if final DSX overshot max_allowed by even 1 byte
     safety = 512
     while cdx_sz > max_allowed:
         over = cdx_sz - max_allowed
         safety += max(1024, over + 512)
         sel = greedy_select(real_bpt, real_model_sz, safety_pad=safety)
-        res = encode_and_measure_dsx(sel, passes=DSX_PASSES)
+        res = encode_and_measure_dsm1(sel, passes=DSM_PASSES)
         cdx_sz, real_bpt, real_model_sz = res[0], res[1], res[2]
 
     (
