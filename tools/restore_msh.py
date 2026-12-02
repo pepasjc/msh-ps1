@@ -57,7 +57,7 @@ from pepa.disc.iso9660 import IsoImage, prepare_output
 from pepa.engines.capcom_dsp import dsm as DSM
 from pepa.engines.capcom_dsp import nsp_mid as XM
 from pepa.systems.arcade import cps2gfx
-from pepa.systems.ps1 import build_ex
+from pepa.systems.ps1 import build_ex, hooks_build
 
 CPS2_TILES_NPY = str(paths.CPS2_TILES_NPY)
 CDX_SLOT_MAX = 0x78C00 - 0x400   # 493,568 B (1 KB margin inside stock 0x78c00 slot)
@@ -1200,50 +1200,151 @@ def main():
         )
 
     # Inject EX Options + Built-in Achievements + Visible Hidden Chars + Live Arcade Frames toggle
-    ex_text_va = 0x8000C000
-    ex_data_va = 0x8000E800
-    tb, db, ex_entry, text_end, data_end = build_ex.build_ex_ach_split(
-        ex_dir=str(paths.EX_ACH_DIR),
-        port_c=str(paths.ASM / "msh_port.c"),
-        text_va=ex_text_va,
-        data_va=ex_data_va,
-        work_dir=str(paths.WORK),
-        extra_defs=["EX_NATIVE_ACH", "EX_NATIVE_OSD"],
-        tag="msh_ex",
-        preset="msh",
+    # Strictly inside PSIO-safe kernel RAM spans (hooks_build.PSIO_SAFE_SPANS), avoiding real-PS1/PSIO
+    # live resident kernel RAM at 0x8000C000..0x8000C100 and 0x8000C800..0x8000F000, AND excluding
+    # 0x8000B110..0x8000B7F0 which MSH's own boot init clears!
+    msh_safe_spans = [s for s in hooks_build.PSIO_SAFE_SPANS if s[0] != 0x8000B110]
+    ex_srcs = build_ex._srcs(str(paths.EX_ACH_DIR), str(paths.ASM / "msh_port.c"), None)
+    ex_chunks, _syms = hooks_build.compile_spanned_blob(
+        [(s, "-Os") for s in ex_srcs],
+        spans=msh_safe_spans,
+        out_dir=str(paths.WORK),
+        includes=[str(paths.EX_ACH_DIR), build_ex.C_DIR, str(paths.WORK)],
+        defines=["EX_NATIVE_ACH", "EX_NATIVE_OSD"],
+        keep_syms=["ex_ach_putdispenv", "msh_font_flush_hook", "msh_cd_read_hook"],
+        entry="ex_ach_putdispenv",
+        name="msh_ex",
     )
-    _syms = build_ex.nm_symbols(config.mips_prefix() + "nm", str(paths.WORK / "msh_ex.elf"))
+    ex_entry     = _syms["ex_ach_putdispenv"]
     font_hook_va = _syms["msh_font_flush_hook"]
     cd_hook_va   = _syms["msh_cd_read_hook"]
-    print(f"[ex_ach] msh_font_flush_hook=0x{font_hook_va:08x} msh_cd_read_hook=0x{cd_hook_va:08x}", flush=True)
-    assert text_end <= 0x8000DC00, f"msh_ex .text too big: 0x{text_end:08x}"
-    assert len(tb) <= 4192 + 1040 + 2060, f"msh_ex .text exceeds caves: {len(tb)}"
-    assert len(db) <= 4192 + 1024, f"msh_ex data too big: {len(db)}"
-    assert data_end <= 0x8000FF80, f"msh_ex BSS overlaps MSH.EXE: 0x{data_end:08x}"
+    print(
+        f"[ex_ach] msh_ex spanned across {len(ex_chunks)} PSIO-safe spans "
+        f"(entry=0x{ex_entry:08x} font=0x{font_hook_va:08x} cd=0x{cd_hook_va:08x})",
+        flush=True,
+    )
 
-    if len(tb) & 3:
-        tb += bytes(4 - (len(tb) & 3))
-    c1 = tb[:4192]
-    c2 = tb[4192 : 4192 + 1040]
-    c3 = tb[4192 + 1040 :]
+    def make_spanned_copy_stub(
+        stub_va: int,
+        entries: list[tuple[int, int, int, int]],
+        orig_pc0: int,
+        flush: str | None = "jal",
+    ) -> bytes:
+        """Table-driven MIPS R3000 copy+clear+zero+FlushCache boot stub.
+        Each entry is (src_va, dst_va, copy_len, total_len), all 4-byte aligned.
+        """
+        n_flush = 2 if flush == "jal" else (4 if flush == "jalr" else 0)
+        n_code = 21 + n_flush + 2
+        table_va = stub_va + n_code * 4
+        ins = [
+            0x3C080000 | ((table_va >> 16) & 0xFFFF),          # 0:  lui   $t0, %hi(table_va)
+            0x35080000 | (table_va & 0xFFFF),                  # 1:  ori   $t0, $t0, %lo(table_va)
+            # outer (2):
+            0x8D0A0004,                                        # 2:  lw    $t2, 4($t0)  (dst)
+            0x8D090000,                                        # 3:  lw    $t1, 0($t0)  (src)
+            0x11400000 | ((21 - 5) & 0xFFFF),                  # 4:  beq   $t2, $zero, done
+            0x8D0B0008,                                        # 5:  lw    $t3, 8($t0)  (copy_end)
+            0x8D0C000C,                                        # 6:  lw    $t4, 12($t0) (zero_end)
+            0x25080010,                                        # 7:  addiu $t0, $t0, 16
+            # copy_loop (8):
+            0x114B0000 | ((16 - 9) & 0xFFFF),                  # 8:  beq   $t2, $t3, zero_loop
+            0x00000000,                                        # 9:  nop
+            0x8D2D0000,                                        # 10: lw    $t5, 0($t1)
+            0x25290004,                                        # 11: addiu $t1, $t1, 4
+            0xAD20FFFC,                                        # 12: sw    $zero, -4($t1)
+            0xAD4D0000,                                        # 13: sw    $t5, 0($t2)
+            0x10000000 | ((8 - 15) & 0xFFFF),                  # 14: b     copy_loop
+            0x254A0004,                                        # 15: addiu $t2, $t2, 4
+            # zero_loop (16):
+            0x114C0000 | ((2 - 17) & 0xFFFF),                  # 16: beq   $t2, $t4, outer
+            0x00000000,                                        # 17: nop
+            0xAD400000,                                        # 18: sw    $zero, 0($t2)
+            0x10000000 | ((16 - 20) & 0xFFFF),                 # 19: b     zero_loop
+            0x254A0004,                                        # 20: addiu $t2, $t2, 4
+        ]
+        # done (21):
+        if flush == "jal":
+            ins += [0x0C000028, 0x34090044]                    # jal 0x800000A0; ori $t1, $zero, 0x44
+        elif flush == "jalr":
+            ins += [0x3C0A8000, 0x354A00A0, 0x0140F809, 0x24090044]
+        ins += [0x08000000 | ((orig_pc0 & 0x0FFFFFFF) >> 2), 0x00000000]
+        assert len(ins) == n_code
+        tbl = bytearray()
+        for src_va, dst_va, copy_len, total_len in entries:
+            assert (src_va & 3) == 0 and (dst_va & 3) == 0
+            assert (copy_len & 3) == 0 and (total_len & 3) == 0 and total_len >= copy_len
+            tbl += struct.pack("<IIII", src_va, dst_va, dst_va + copy_len, dst_va + total_len)
+        tbl += struct.pack("<IIII", 0, 0, 0, 0)
+        return b"".join(struct.pack("<I", w) for w in ins) + bytes(tbl)
 
-    m_src1, m_src2 = 0x80077410, 0x80076AB8
-    m_stub1_va, m_stub2_va = 0x80078C60, 0x80078CE0
-    assert all(x == 0 for x in exe[va2off(m_src1) : va2off(m_src1) + len(c1)])
-    exe[va2off(m_src1) : va2off(m_src1) + len(c1)] = c1
+    boot_lba, boot_sz = fmap["SLUS_002.57"]
+    boot_exe = bytearray(d.read(boot_lba, boot_sz))
+    d.close()
+    def bva2off(va: int) -> int:
+        return 0x800 + (va - 0x80100000)
+
+    # Pack spanned PSIO-safe chunks into verified-zero caves across MSH.EXE and SLUS_002.57.
+    # MSH.EXE caves (5,232 B) stay clear of 0x80078E08 runtime pointers; SLUS_002.57 caves (7,340 B).
+    caves = [
+        ("main", exe,      va2off,  0x80077410, 4192),
+        ("main", exe,      va2off,  0x80076AB8, 1040),
+        ("boot", boot_exe, bva2off, 0x801221A0, 4192),
+        ("boot", boot_exe, bva2off, 0x8010FFF4, 2060),
+        ("boot", boot_exe, bva2off, 0x801233C0, 1088),
+    ]
+    cave_cur = [va for _, _, _, va, _ in caves]
+    cave_end = [va + cap for _, _, _, va, cap in caves]
+    main_entries: list[tuple[int, int, int, int]] = []
+    boot_entries: list[tuple[int, int, int, int]] = []
+
+    for dst_va, blob in ex_chunks:
+        total_len = (len(blob) + 3) & ~3
+        padded = blob + bytes(total_len - len(blob))
+        copy_len = (len(padded.rstrip(b"\x00")) + 3) & ~3
+        pos = 0
+        while pos < copy_len:
+            rem = copy_len - pos
+            placed = False
+            for ci_idx, (owner, buf, fn_off, _, _) in enumerate(caves):
+                avail = cave_end[ci_idx] - cave_cur[ci_idx]
+                if avail <= 0:
+                    continue
+                take = min(rem, avail) & ~3
+                if take <= 0:
+                    continue
+                src_va = cave_cur[ci_idx]
+                cave_cur[ci_idx] += take
+                off = fn_off(src_va)
+                assert all(x == 0 for x in buf[off : off + take]), f"cave 0x{src_va:08x} not zero!"
+                buf[off : off + take] = padded[pos : pos + take]
+                is_last = (pos + take == copy_len)
+                seg_total = (total_len - pos) if is_last else take
+                ent = (src_va, dst_va + pos, take, seg_total)
+                (main_entries if owner == "main" else boot_entries).append(ent)
+                pos += take
+                placed = True
+                break
+            if not placed:
+                raise RuntimeError(f"msh_ex exceeded verified-zero caves ({rem} B remaining)")
+        if copy_len == 0 and total_len > 0:
+            main_entries.append((0, dst_va, 0, total_len))
+
+    m_stub_va = 0x80078C60
     orig_m_pc0, = struct.unpack_from("<I", exe, 0x10)
-    if c2:
-        assert all(x == 0 for x in exe[va2off(m_src2) : va2off(m_src2) + len(c2)])
-        exe[va2off(m_src2) : va2off(m_src2) + len(c2)] = c2
-        m_stub1 = build_ex.make_copy_stub(m_src1, ex_text_va, len(c1), ex_text_va + len(c1), m_stub2_va, flush=None)
-        m_stub2 = build_ex.make_copy_stub(m_src2, ex_text_va + len(c1), len(c2), ex_text_va + len(c1) + len(c2), orig_m_pc0, flush="jal")
-        assert len(m_stub1) <= m_stub2_va - m_stub1_va
-        exe[va2off(m_stub1_va) : va2off(m_stub1_va) + len(m_stub1)] = m_stub1
-        exe[va2off(m_stub2_va) : va2off(m_stub2_va) + len(m_stub2)] = m_stub2
-    else:
-        m_stub1 = build_ex.make_copy_stub(m_src1, ex_text_va, len(c1), text_end, orig_m_pc0, flush="jal")
-        exe[va2off(m_stub1_va) : va2off(m_stub1_va) + len(m_stub1)] = m_stub1
-    struct.pack_into("<I", exe, 0x10, m_stub1_va)
+    m_stub = make_spanned_copy_stub(m_stub_va, main_entries, orig_m_pc0, flush="jal")
+    assert len(m_stub) <= 0x80078E00 - m_stub_va, f"m_stub overflow: {len(m_stub)}"
+    assert all(x == 0 for x in exe[va2off(m_stub_va) : va2off(m_stub_va) + len(m_stub)])
+    exe[va2off(m_stub_va) : va2off(m_stub_va) + len(m_stub)] = m_stub
+    struct.pack_into("<I", exe, 0x10, m_stub_va)
+
+    b_stub_va = 0x801232C0
+    orig_b_pc0, = struct.unpack_from("<I", boot_exe, 0x10)
+    b_stub = make_spanned_copy_stub(b_stub_va, boot_entries, orig_b_pc0, flush="jal")
+    assert len(b_stub) <= 0x801233C0 - b_stub_va, f"b_stub overflow: {len(b_stub)}"
+    assert all(x == 0 for x in boot_exe[bva2off(b_stub_va) : bva2off(b_stub_va) + len(b_stub)])
+    boot_exe[bva2off(b_stub_va) : bva2off(b_stub_va) + len(b_stub)] = b_stub
+    struct.pack_into("<I", boot_exe, 0x10, b_stub_va)
+
     for caller in (0x800119A0, 0x80011B24, 0x80011B2C):
         old_w, = struct.unpack_from("<I", exe, va2off(caller))
         assert old_w == (0x0C000000 | ((0x8005EE04 & 0x0FFFFFFF) >> 2)), f"unexpected @ 0x{caller:08x}: 0x{old_w:08x}"
@@ -1255,52 +1356,6 @@ def main():
     old_cd, = struct.unpack_from("<I", exe, va2off(0x800112FC))
     assert old_cd == (0x0C000000 | ((0x80011380 & 0x0FFFFFFF) >> 2)), f"unexpected @ 0x800112FC: 0x{old_cd:08x}"
     struct.pack_into("<I", exe, va2off(0x800112FC), 0x0C000000 | ((cd_hook_va & 0x0FFFFFFF) >> 2))
-
-    boot_lba, boot_sz = fmap["SLUS_002.57"]
-    boot_exe = bytearray(d.read(boot_lba, boot_sz))
-    d.close()
-    b_src1, b_src2, b_src3 = 0x801221A0, 0x8010FFF4, 0x80123400
-    b_stub1_va, b_stub2_va, b_stub3_va = 0x801232C0, 0x80123320, 0x80123380
-    def bva2off(va: int) -> int:
-        return 0x800 + (va - 0x80100000)
-    if len(db) & 3:
-        db += bytes(4 - (len(db) & 3))
-    d1 = db[:4192]
-    d2 = db[4192:]
-    assert all(x == 0 for x in boot_exe[bva2off(b_src1) : bva2off(b_src1) + len(d1)])
-    boot_exe[bva2off(b_src1) : bva2off(b_src1) + len(d1)] = d1
-    if d2:
-        assert all(x == 0 for x in boot_exe[bva2off(b_src3) : bva2off(b_src3) + len(d2)])
-        boot_exe[bva2off(b_src3) : bva2off(b_src3) + len(d2)] = d2
-    orig_b_pc0, = struct.unpack_from("<I", boot_exe, 0x10)
-    # Chain boot copy stubs: b_stub1 (d1) -> [b_stub3 (d2)] -> [b_stub2 (c3)] -> orig_b_pc0
-    next_after_d2 = b_stub2_va if c3 else orig_b_pc0
-    next_after_d1 = b_stub3_va if d2 else next_after_d2
-    b_stub1 = build_ex.make_copy_stub(
-        b_src1, ex_data_va, len(d1), ex_data_va + len(d1) if d2 else data_end, next_after_d1,
-        flush="jal" if (not d2 and not c3) else None,
-    )
-    assert len(b_stub1) <= b_stub2_va - b_stub1_va
-    assert all(x == 0 for x in boot_exe[bva2off(b_stub1_va) : bva2off(b_stub1_va) + len(b_stub1)])
-    boot_exe[bva2off(b_stub1_va) : bva2off(b_stub1_va) + len(b_stub1)] = b_stub1
-    if d2:
-        b_stub3 = build_ex.make_copy_stub(
-            b_src3, ex_data_va + len(d1), len(d2), data_end, next_after_d2,
-            flush="jal" if not c3 else None,
-        )
-        assert len(b_stub3) <= b_src3 - b_stub3_va
-        assert all(x == 0 for x in boot_exe[bva2off(b_stub3_va) : bva2off(b_stub3_va) + len(b_stub3)])
-        boot_exe[bva2off(b_stub3_va) : bva2off(b_stub3_va) + len(b_stub3)] = b_stub3
-    if c3:
-        assert all(x == 0 for x in boot_exe[bva2off(b_src2) : bva2off(b_src2) + len(c3)])
-        boot_exe[bva2off(b_src2) : bva2off(b_src2) + len(c3)] = c3
-        b_stub2 = build_ex.make_copy_stub(
-            b_src2, ex_text_va + len(c1) + len(c2), len(c3), text_end, orig_b_pc0, flush="jal",
-        )
-        assert len(b_stub2) <= b_stub3_va - b_stub2_va
-        assert all(x == 0 for x in boot_exe[bva2off(b_stub2_va) : bva2off(b_stub2_va) + len(b_stub2)])
-        boot_exe[bva2off(b_stub2_va) : bva2off(b_stub2_va) + len(b_stub2)] = b_stub2
-    struct.pack_into("<I", boot_exe, 0x10, b_stub1_va)
 
     paths.BUILD.mkdir(parents=True, exist_ok=True)
     out_bin = str(paths.OUT_BIN)

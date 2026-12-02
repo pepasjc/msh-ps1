@@ -33,7 +33,8 @@ def test_beetle_2mb_arcade_flow(emu, built, golden):
         emu.tap("start", 6, 55)
         if emu.u32(0x80011380) == 0x27BDFFD8 and emu.u32(0x800773B4) > 30:
             break
-    assert emu.u32(0x8000C000) != 0, "msh_ex runtime not loaded at 0x8000C000"
+    assert emu.u32(0x8000F040) != 0, "msh_ex runtime not loaded at PSIO-safe span 0x8000F040"
+    assert emu.u32(0x8000C000) == 0, "PSIO reserved kernel RAM 0x8000C000 must stay untouched"
 
     # Reach Mode Select (OPT.BIN patched)
     for _ in range(30):
