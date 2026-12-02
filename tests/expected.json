@@ -1,6 +1,6 @@
 {
  "build.max_fighter_vb_size": 95632,
- "build.out_sha1": "c4b996e7be271586d3d10c93bd1fcf325902edf4",
+ "build.out_sha1": "06b1ffa31d5dddc953f1e02a155e16f008719115",
  "build.spu_peak": 389520,
  "build.sys_vb_size": 194144,
  "image.beetle_2mb_modesel": "cc7eee0b",

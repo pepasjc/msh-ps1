@@ -11,6 +11,10 @@
 
         .globl  msh_buf0_flush_fast
         .globl  sprites_b0_guard
+        .globl  bios_firstfile
+        .globl  bios_card_write
+        .globl  psx_flush_cache
+        .globl  ex_zero
 
 #define SP_B0_MAGIC  0x038c     /* 0x42305031 ('B0P1') when persistent buf0 active */
 #define SP_B0_X      0x0390     /* saved 1188(gp) */
@@ -130,3 +134,32 @@ sprites_b0_guard:
         addiu   $sp, $sp, 16
 2:      j       0x8001a208
         nop
+
+/* Minimal PS1 BIOS B-table / A-table stubs (open/read/write/close reuse MSH.EXE 0x80061d90..dc0) */
+        .section .text.bios_firstfile, "ax"
+        .p2align 2
+bios_firstfile:
+        addiu   $t2, $zero, 0xB0
+        jr      $t2
+        addiu   $t1, $zero, 0x42
+
+        .section .text.bios_card_write, "ax"
+        .p2align 2
+bios_card_write:
+        addiu   $t2, $zero, 0xB0
+        jr      $t2
+        addiu   $t1, $zero, 0x4E
+
+        .section .text.psx_flush_cache, "ax"
+        .p2align 2
+psx_flush_cache:
+        addiu   $t2, $zero, 0xA0
+        jr      $t2
+        addiu   $t1, $zero, 0x44
+
+        .section .text.ex_zero, "ax"
+        .p2align 2
+ex_zero:
+        addiu   $t2, $zero, 0xA0
+        jr      $t2
+        addiu   $t1, $zero, 0x28        /* BIOS A0:28 = bzero(dst, len) */

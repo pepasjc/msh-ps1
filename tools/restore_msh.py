@@ -1376,10 +1376,16 @@ def main():
         )
 
     # Inject EX Options + Built-in Achievements + Visible Hidden Chars + Live Arcade Frames toggle
-    # Strictly inside PSIO-safe kernel RAM spans (hooks_build.PSIO_SAFE_SPANS), avoiding real-PS1/PSIO
-    # live resident kernel RAM at 0x8000C000..0x8000C100 and 0x8000C800..0x8000F000, AND excluding
-    # 0x8000B110..0x8000B7F0 which MSH's own boot init clears!
-    msh_safe_spans = [s for s in hooks_build.PSIO_SAFE_SPANS if s[0] != 0x8000B110]
+    # Strictly inside real-PS1/PSIO-safe kernel RAM spans (proven free on SCPH-5500 + PSIO with & without
+    # Memory Card; avoiding live PSIO kernel RAM 0x8000C000..0x8000C100, 0x8000C800..0x8000F000,
+    # BIOS 0x80008700..0x80008900, and MSH boot-cleared 0x8000B110..0x8000B7F0).
+    msh_safe_spans = sorted(
+        [(0x8000F010, 0x8000FFE0)]
+        + [s for s in hooks_build.PSIO_SAFE_SPANS if s[0] not in (0x8000F040, 0x8000B110)]
+        + [(0x80009A10, 0x80009CF0)],
+        key=lambda s: s[1] - s[0],
+        reverse=True,
+    )
     ex_srcs = build_ex._srcs(str(paths.EX_ACH_DIR), str(paths.ASM / "msh_port.c"), None) + [
         str(paths.ASM / "msh_b0flush.S"),
     ]
@@ -1387,9 +1393,9 @@ def main():
         [(s, "-Os") for s in ex_srcs],
         spans=msh_safe_spans,
         out_dir=str(paths.WORK),
-        includes=[str(paths.EX_ACH_DIR), build_ex.C_DIR, str(paths.WORK)],
-        defines=["EX_NATIVE_ACH", "EX_NATIVE_OSD"],
-        keep_syms=["ex_ach_putdispenv", "msh_font_flush_hook", "msh_cd_read_hook", "msh_buf0_flush_fast", "sprites_b0_guard"],
+        includes=[str(paths.EX_ACH_DIR), build_ex.C_DIR, str(paths.ASM), str(paths.WORK)],
+        defines=["EX_NATIVE_ACH", "EX_NATIVE_OSD", "EX_COMPACT_ACHS", "EX_MEMCARD"],
+        keep_syms=["ex_ach_putdispenv", "msh_font_flush_hook", "msh_cd_read_hook", "msh_buf0_flush_fast", "sprites_b0_guard", "g_mc_dbg"],
         entry="ex_ach_putdispenv",
         name="msh_ex",
     )
@@ -1464,13 +1470,15 @@ def main():
         return 0x800 + (va - 0x80100000)
 
     # Pack spanned PSIO-safe chunks into verified-zero caves across MSH.EXE and SLUS_002.57.
-    # MSH.EXE caves (5,232 B) stay clear of 0x80078E08 runtime pointers; SLUS_002.57 caves (7,340 B).
+    # Every source cave is cleared back to 0x00000000 by the boot stub BEFORE orig_pc0 runs.
     caves = [
         ("main", exe,      va2off,  0x80077410, 4192),
         ("main", exe,      va2off,  0x80076AB8, 1040),
+        ("main", exe,      va2off,  0x80078E00,  512),
         ("boot", boot_exe, bva2off, 0x801221A0, 4192),
         ("boot", boot_exe, bva2off, 0x8010FFF4, 2060),
-        ("boot", boot_exe, bva2off, 0x801233C0, 1088),
+        ("boot", boot_exe, bva2off, 0x801233E0, 1056),
+        ("boot", boot_exe, bva2off, 0x801112F8,  256),
     ]
     cave_cur = [va for _, _, _, va, _ in caves]
     cave_end = [va + cap for _, _, _, va, cap in caves]
@@ -1520,7 +1528,7 @@ def main():
     b_stub_va = 0x801232C0
     orig_b_pc0, = struct.unpack_from("<I", boot_exe, 0x10)
     b_stub = make_spanned_copy_stub(b_stub_va, boot_entries, orig_b_pc0, flush="jal")
-    assert len(b_stub) <= 0x801233C0 - b_stub_va, f"b_stub overflow: {len(b_stub)}"
+    assert len(b_stub) <= 0x801233E0 - b_stub_va, f"b_stub overflow: {len(b_stub)}"
     assert all(x == 0 for x in boot_exe[bva2off(b_stub_va) : bva2off(b_stub_va) + len(b_stub)])
     boot_exe[bva2off(b_stub_va) : bva2off(b_stub_va) + len(b_stub)] = b_stub
     struct.pack_into("<I", boot_exe, 0x10, b_stub_va)

@@ -41,12 +41,16 @@
 /* Native MSH.EXE & OPT.BIN menu drawing routines */
 #define MSH_SFX(id)             ((void (*)(int))0x80023750u)(id)
 #define MSH_SET_STATE(fn, m)    ((void (*)(void *, int))0x8001879Cu)((void *)(fn), (m))
-#define MSH_FONT_SMALL(x,y,c,s) ((void (*)(int,int,int,const char*))0x80015EE8u)((x)*8+24, (y)*8, (c), (s))
 #define MSH_FONT_BIG(x,y,c,s)   ((void (*)(int,int,int,const char*))0x80016230u)((x)*8+24, (y)*8, (c), (s))
 #define OPT_BG_BEGIN()          ((void (*)(void))0x801E004Cu)()
 #define OPT_BG_SUBMIT()         ((void (*)(void))0x801E008Cu)()
 #define OPT_PAD_READ()          ((void (*)(void))0x801E3FC8u)()
 #define OPT_MAIN_INIT           0x801E0450u
+
+__attribute__((noinline))
+static void msh_txt(int x, int y, int c, const char *s) {
+    ((void (*)(int, int, int, const char *))0x80015EE8u)(x * 8 + 24, y * 8, c, s);
+}
 
 #define U32(a) (*(volatile uint32_t *)(a))
 #define U16(a) (*(volatile uint16_t *)(a))
@@ -54,43 +58,7 @@
 #define U8(a)  (*(volatile uint8_t *)(a))
 #define JAL(t) (0x0C000000u | (((uint32_t)(t) >> 2) & 0x03FFFFFFu))
 
-const char port_game_title[] = "MSH RESTORED";
-const char port_card_file[]  = "bu00:BASLUS-00257ACH";
-
-/* RetroAchievements-grade Marvel Super Heroes set (30 achievements, 375 points) */
-const ach_def_t port_achs[] = {
-    { "FIRST STRIKE",          "LAND THE FIRST HIT IN ARCADE",   5  }, /*  0 */
-    { "POWER OF INFINITY",     "ACTIVATE AN INFINITY GEM",       5  }, /*  1 */
-    { "FULL INFINITY GAUGE",   "CHARGE SUPER GAUGE TO LEVEL 3",  5  }, /*  2 */
-    { "MARVELOUS COMBO",       "LAND A 5-HIT COMBO",             5  }, /*  3 */
-    { "SUPERIOR COMBO",        "LAND A 10-HIT COMBO",            10 }, /*  4 */
-    { "HYPER COMBO MASTER",    "LAND A 15-HIT COMBO",            15 }, /*  5 */
-    { "INFINITY COMBO!",       "LAND A 20-HIT COMBO",            25 }, /*  6 */
-    { "HEROIC VICTORY",        "WIN YOUR FIRST ARCADE ROUND",    5  }, /*  7 */
-    { "INFINITY FINISHER",     "WIN A ROUND WITH A HYPER KO",    10 }, /*  8 */
-    { "UNTOUCHABLE HERO",      "WIN A ROUND WITH FULL 144 HP",   10 }, /*  9 */
-    { "CLUTCH COMEBACK",       "WIN A ROUND UNDER 20 HP",        15 }, /* 10 */
-    { "GEM COLLECTOR",         "REACH STAGE 4 IN ARCADE MODE",   10 }, /* 11 */
-    { "FALL OF LATVERIA",      "DEFEAT DR. DOOM IN ARCADE",      15 }, /* 12 */
-    { "GAUNTLET SHATTERED",    "DEFEAT THANOS IN ARCADE",        25 }, /* 13 */
-    { "FLAWLESS VICTORY",      "CLEAR ARCADE WITH NO CONTINUES", 25 }, /* 14 */
-    { "TRUE AVENGER",          "CLEAR ARCADE WITHOUT A LOSS",    50 }, /* 15 */
-    { "FRIENDLY NEIGHBORHOOD", "CLEAR ARCADE AS SPIDER-MAN",     10 }, /* 16 */
-    { "SENTINEL OF LIBERTY",   "CLEAR ARCADE AS CAP. AMERICA",   10 }, /* 17 */
-    { "STRONGEST THERE IS",    "CLEAR ARCADE AS HULK",           10 }, /* 18 */
-    { "INVINCIBLE IRON MAN",   "CLEAR ARCADE AS IRON MAN",       10 }, /* 19 */
-    { "BEST AT WHAT HE DOES",  "CLEAR ARCADE AS WOLVERINE",      10 }, /* 20 */
-    { "CRIMSON DAWN",          "CLEAR ARCADE AS PSYLOCKE",       10 }, /* 21 */
-    { "SON OF MEPHISTO",       "CLEAR ARCADE AS BLACKHEART",     10 }, /* 22 */
-    { "LORD OF CHAOS",         "CLEAR ARCADE AS SHUMA-GORATH",   10 }, /* 23 */
-    { "UNSTOPPABLE FORCE",     "CLEAR ARCADE AS JUGGERNAUT",     10 }, /* 24 */
-    { "MASTER OF MAGNETISM",   "CLEAR ARCADE AS MAGNETO",        10 }, /* 25 */
-    { "MONARCH OF LATVERIA",   "CLEAR ARCADE AS DR. DOOM",       15 }, /* 26 */
-    { "THE MAD TITAN",         "CLEAR ARCADE AS THANOS",         15 }, /* 27 */
-    { "GEM MASTER",            "ACTIVATE 3 GEMS IN ONE RUN",     10 }, /* 28 */
-    { "HYPER SHOWSTOPPER",     "SCORE 3 HYPER KOS IN ONE RUN",   10 }, /* 29 */
-};
-const uint8_t port_ach_count = (uint8_t)(sizeof(port_achs) / sizeof(port_achs[0]));
+#include "msh_ach_data.h"
 
 /* Extended Mode Select (OPT.BIN) menu tables using MSH's native big arcade font (fnt=2) */
 typedef struct {
@@ -129,24 +97,10 @@ static msh_menu_item_t s_menu_tab2[7] = {
  *   Hulk(04)/Iron(06) --LEFT--> Dr. Doom(14) --LEFT--> Thanos(16) --LEFT--> Jugg(10)
  *   Jugg(10)/Blackh(0C) --RIGHT--> Thanos(16) --RIGHT--> Dr. Doom(14) --RIGHT--> Hulk(04)
  */
-static const uint16_t s_grid_stock[12][4] = {
-    {0x00,0x02,0x08,0x12}, {0x00,0x02,0x0A,0x0E}, {0x04,0x06,0x04,0x08}, {0x04,0x06,0x06,0x0A},
-    {0x08,0x0A,0x04,0x00}, {0x08,0x0A,0x06,0x02}, {0x10,0x0C,0x0E,0x0C}, {0x12,0x0E,0x02,0x0C},
-    {0x10,0x0C,0x12,0x10}, {0x12,0x0E,0x00,0x10}, {0x00,0x02,0x08,0x12}, {0x00,0x02,0x0A,0x0E},
-};
-static const uint16_t s_grid_hidden[12][4] = {
-    {0x00,0x02,0x08,0x12}, /* 00 Spidey:   UP/DN/LT/RT stock */
-    {0x00,0x02,0x0A,0x0E}, /* 02 Cap:      UP/DN/LT/RT stock */
-    {0x04,0x06,0x14,0x08}, /* 04 Hulk:     LEFT -> Dr. Doom */
-    {0x04,0x06,0x14,0x0A}, /* 06 IronMan:  LEFT -> Dr. Doom */
-    {0x08,0x0A,0x04,0x00}, /* 08 Wolv:     UP/DN/LT/RT stock */
-    {0x08,0x0A,0x06,0x02}, /* 0A Psylocke: UP/DN/LT/RT stock */
-    {0x10,0x0C,0x0E,0x16}, /* 0C Blackh:   RIGHT -> Thanos */
-    {0x12,0x0E,0x02,0x0C}, /* 0E Shuma:    UP/DN/LT/RT stock */
-    {0x10,0x0C,0x12,0x16}, /* 10 Jugg:     RIGHT -> Thanos */
-    {0x12,0x0E,0x00,0x10}, /* 12 Magneto:  UP/DN/LT/RT stock */
-    {0x14,0x14,0x16,0x04}, /* 14 DR. DOOM: LEFT -> Thanos, RIGHT -> Hulk */
-    {0x16,0x16,0x10,0x14}, /* 16 THANOS:   LEFT -> Juggernaut, RIGHT -> Dr. Doom */
+static const uint8_t s_grid_stock[48] = {
+    0x00,0x02,0x08,0x12, 0x00,0x02,0x0A,0x0E, 0x04,0x06,0x04,0x08, 0x04,0x06,0x06,0x0A,
+    0x08,0x0A,0x04,0x00, 0x08,0x0A,0x06,0x02, 0x10,0x0C,0x0E,0x0C, 0x12,0x0E,0x02,0x0C,
+    0x10,0x0C,0x12,0x10, 0x12,0x0E,0x00,0x10, 0x00,0x02,0x08,0x12, 0x00,0x02,0x0A,0x0E,
 };
 
 /* Native menu state */
@@ -162,17 +116,11 @@ static uint8_t  s_last_af_opt;
 static uint32_t s_last_s0[2];
 static uint8_t  s_last_cs_hidden;
 
-/* Arcade achievement run tracking */
-static uint8_t  s_prev_stage;
-static uint8_t  s_prev_my_wins;
-static uint8_t  s_prev_opp_wins;
-static uint8_t  s_prev_my_hfin;
-static uint8_t  s_prev_gem_on;
-static uint8_t  s_no_cont;
-static uint8_t  s_no_loss;
-static uint8_t  s_run_gems;
-static uint8_t  s_run_hypers;
-static uint8_t  s_in_arcade_run;
+/* Arcade achievement run tracking (contiguous struct for compact reset) */
+static struct {
+    uint8_t in_arcade_run, no_cont, no_loss, run_gems, run_hypers;
+    uint8_t prev_my_wins, prev_opp_wins, prev_my_hfin, prev_gem_on, prev_stage;
+} s_run;
 
 /* ================================================================ 8 MB RAM Mode (48-Slot LRU + Hot-Pin Cache & Raw Tiles) */
 #define RAM8_CD_HDR    0x80200000u
@@ -209,29 +157,17 @@ static uint8_t msh_has_8mb(void) {
 
 __attribute__((noinline))
 static uint32_t ram8_wsum(uint32_t addr, uint32_t nbytes) {
-    const uint32_t *p = (const uint32_t *)addr;
-    uint32_t s = 0u, n = nbytes >> 2;
-    while (n--) s += *p++;
+    const uint32_t *p = (const uint32_t *)addr, *e = (const uint32_t *)(addr + nbytes);
+    uint32_t s = 0u;
+    while (p < e) s += *p++;
     return s;
 }
 
 __attribute__((noinline))
 static void ram8_wcopy(uint32_t dst, uint32_t src, uint32_t nbytes) {
     uint32_t *d = (uint32_t *)dst;
-    const uint32_t *s = (const uint32_t *)src;
-    uint32_t n = nbytes >> 2;
-    while (n--) *d++ = *s++;
-}
-
-static uint32_t ram8_bcd2u(uint32_t b) {
-    return ((b >> 4) * 10u) + (b & 15u);
-}
-
-static uint32_t ram8_msf_to_lba150(uint32_t msf) {
-    uint32_t m = ram8_bcd2u(msf & 0xFFu);
-    uint32_t s = ram8_bcd2u((msf >> 8) & 0xFFu);
-    uint32_t f = ram8_bcd2u((msf >> 16) & 0xFFu);
-    return (m * 60u + s) * 75u + f;
+    const uint32_t *s = (const uint32_t *)src, *e = (const uint32_t *)(src + nbytes);
+    while (s < e) *d++ = *s++;
 }
 
 __attribute__((noinline))
@@ -273,20 +209,16 @@ static int ram8_evict_lru(ram8_cd_hdr_t *h) {
     return 1;
 }
 
-static void psx_flush_cache(void);
+extern void psx_flush_cache(void);
 
 /* Hooked at MSH.EXE 0x800112FC (jal 0x80011380 -> jal msh_cd_read_hook).
  * CD-ROM DMA ALWAYS targets <2 MB dst; 8 MB upper RAM is accessed strictly by CPU lw/sw! */
-__attribute__((section(".text.hooks"), used))
+__attribute__((used))
 uint32_t msh_cd_read_hook(void *dst) {
-    uint32_t d = (uint32_t)dst;
-    if (!msh_has_8mb() || (d & 3u) || d < 0x80010000u || d >= 0x80200000u) {
-        return ((uint32_t (*)(void *))ORIG_CD_READ)(dst);
-    }
+    uint32_t d   = (uint32_t)dst;
     uint32_t msf = U32(0x800B78C0u);
-    uint32_t sz  = U32(0x800B78C4u);
-    uint32_t nb  = (sz + 0x7FFu) & ~0x7FFu;
-    if (nb == 0u || nb > 0x100000u) {
+    uint32_t nb  = (U32(0x800B78C4u) + 0x7FFu) & ~0x7FFu;
+    if (!msh_has_8mb() || (d & 3u) || d < 0x80010000u || d >= 0x80200000u || nb == 0u || nb > 0x100000u) {
         return ((uint32_t (*)(void *))ORIG_CD_READ)(dst);
     }
     ram8_cd_hdr_t *h = ram8_hdr();
@@ -300,17 +232,16 @@ uint32_t msh_cd_read_hook(void *dst) {
                 return nb;
             }
             /* Upper RAM corrupted: reset cache cleanly before re-reading from CD */
-            h->dyn_hi = RAM8_CD_BASE;
-            h->pin_lo = RAM8_CD_END;
-            h->cnt    = 0u;
+            h->magic = 0u;
+            h = ram8_hdr();
             break;
         }
     }
     uint32_t got = ((uint32_t (*)(void *))ORIG_CD_READ)(dst);
     if (got == nb && nb <= (RAM8_CD_END - RAM8_CD_BASE)) {
-        uint32_t lba150 = ram8_msf_to_lba150(msf);
-        /* Pin hot Character Select & Mode Select files (SELECT dir: LBA 2470..3300 -> +150 = 2620..3450) */
-        uint32_t want_pin = (lba150 >= 2620u && lba150 <= 3450u && h->pin_lo >= RAM8_PIN_MIN + nb) ? 1u : 0u;
+        /* Pin hot Character Select & Mode Select files (SELECT dir: BCD MSF 00:34:xx..00:46:xx) */
+        uint32_t sec_bcd = (msf >> 8) & 0xFFu;
+        uint32_t want_pin = ((msf & 0xFFu) == 0u && sec_bcd >= 0x34u && sec_bcd <= 0x46u && h->pin_lo >= RAM8_PIN_MIN + nb) ? 1u : 0u;
         while (h->cnt >= RAM8_CD_MAX || h->dyn_hi + nb > h->pin_lo) {
             if (!ram8_evict_lru(h)) return got;
         }
@@ -341,12 +272,10 @@ static void predecode_8mb_tiles(void) {
     if (!msh_has_8mb()) return;
     for (uint32_t slot = 0u; slot < 2u; slot++) {
         uint32_t s3_va = U32(0x80078E08u + slot * 4u);
-        if (s3_va < 0x80010000u || s3_va >= 0x80200000u || (s3_va & 3u)) continue;
-        if (U32(s3_va) != 0x314D5344u) continue; /* only convert 'DSM1' fighters */
+        if (s3_va < 0x80080000u || s3_va >= 0x80200000u || U32(s3_va) != 0x314D5344u) continue;
         uint32_t s2_va = U32(0x80078E30u + slot * 4u);
         uint32_t s4_va = U32(0x80078F40u + slot * 4u);
-        if (s2_va < 0x80010000u || s2_va >= s3_va || (s2_va & 3u)) continue;
-        if (s4_va <= s3_va + 32u || s4_va >= 0x80200000u) continue;
+        if (s2_va >= s3_va || s4_va <= s3_va + 32u) continue;
         uint32_t n_ent = (s3_va - s2_va) >> 2;
         volatile uint32_t *s2 = (volatile uint32_t *)s2_va;
         while (n_ent > 0u && s2[n_ent - 1u] < s2[0]) n_ent--;
@@ -388,25 +317,6 @@ static void predecode_8mb_tiles(void) {
     }
 }
 
-static char *msh_cat(char *dst, const char *src) {
-    while (*src) *dst++ = *src++;
-    *dst = 0;
-    return dst;
-}
-
-static void psx_flush_cache(void) {
-    register uint32_t t1 __asm__("$9") = 0x44u;
-    __asm__ volatile (
-        "li $t2, 0xA0\n"
-        "jalr $t2\n"
-        "nop\n"
-        : "+r"(t1)
-        :
-        : "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$10", "$11",
-          "$12", "$13", "$14", "$15", "$24", "$25", "$31", "memory"
-    );
-}
-
 /* ================================================================ Zero-Stall Native OT Font Renderer */
 
 /* Emits 20-byte SPRT primitives directly into MSH's ASCIIC.TEX OT (cur_db + 0x100)
@@ -435,7 +345,6 @@ void port_draw_text_px(int px, int py, uint8_t col, const char *s) {
             px += 8;
             continue;
         }
-        if (ch == '/' && *s == '/') s++;
         uint32_t u = (uint32_t)(ch & 0x1Fu) << 3;
         uint32_t v = (uint32_t)(ch >> 5) << 3;
         spr[0] = (ot_val & 0x00FFFFFFu) | 0x04000000u;
@@ -456,11 +365,10 @@ void port_draw_text_px(int px, int py, uint8_t col, const char *s) {
 static void msh_menu_pad_hook(void);
 
 /* Hooked into all 4 MSH.EXE jal 0x800163A8 font OT flush sites (right before DrawOTag!) */
-__attribute__((section(".text.hooks"), used))
+__attribute__((used))
 void msh_font_flush_hook(void) {
     ex_ach_draw_native();
-    if (s_ram8_state == 2u && !s_native_mode && U16(GAME_STATE_ADDR) == 0u &&
-        U32(0x801E0534u) == JAL(msh_menu_pad_hook)) {
+    if (s_ram8_state == 2u && !s_native_mode && port_card_mode() == 2u) {
         port_draw_text_px(252, 206, 0u, "8MB RAM");
     }
     ((void (*)(void))ORIG_FONT_FLUSH)();
@@ -478,7 +386,7 @@ static void msh_charsel_draw_cursor(uint8_t *obj) {
     ((void (*)(void *))0x8001C00Cu)(obj);
 }
 
-__attribute__((section(".text.cold"), noinline))
+__attribute__((noinline))
 static void patch_select_overlay(uint8_t hidden_on) {
     if (U32(0x801C23D8u) != 0x3C03801Du || U32(0x801C23DCu) != 0x246304D4u) {
         s_last_cs_hidden = 0xFFu;
@@ -497,16 +405,20 @@ static void patch_select_overlay(uint8_t hidden_on) {
     }
     if (freshly_loaded || hidden_on != s_last_cs_hidden) {
         volatile uint16_t *gt = (volatile uint16_t *)0x801D04D4u;
-        const uint16_t *src = hidden_on ? &s_grid_hidden[0][0] : &s_grid_stock[0][0];
-        for (int i = 0; i < 48; i++) gt[i] = src[i];
+        for (int i = 0; i < 48; i++) gt[i] = s_grid_stock[i];
+        if (hidden_on) {
+            static const uint8_t hp[8] = { 0x14,0x14,0x16,0x04, 0x16,0x16,0x10,0x14 };
+            gt[10] = gt[14] = 0x14u;
+            gt[27] = gt[35] = 0x16u;
+            for (int i = 0; i < 8; i++) gt[40 + i] = hp[i];
+        }
         s_last_cs_hidden = hidden_on;
     }
 }
 
 /* ================================================================ Native OPT.BIN EX OPTIONS & ACHIEVEMENTS */
 
-static void msh_native_ach_tick(void);
-static void msh_native_ex_tick(void);
+static void msh_native_tick(void);
 
 static void draw_native_ex_frame(void) {
     static const char *const lab[5] = {
@@ -523,32 +435,38 @@ static void draw_native_ex_frame(void) {
     for (uint8_t i = 0u; i < 5u; i++) {
         int y = 8 + (int)i * 3;
         uint8_t v = ex_ach_get_opt(i);
-        MSH_FONT_SMALL(5, y, (s_nex_sel == i) ? 2 : 0, lab[i]);
-        MSH_FONT_SMALL(24, y, v ? 0 : 3, "ON");
-        MSH_FONT_SMALL(30, y, v ? 3 : 0, "OFF");
+        msh_txt(5, y, (s_nex_sel == i) ? 2 : 0, lab[i]);
+        msh_txt(24, y, v ? 0 : 3, "ON");
+        msh_txt(30, y, v ? 3 : 0, "OFF");
     }
-    MSH_FONT_SMALL(5, 25, 0, "PRESS START OR TRIANGLE TO EXIT.");
+    msh_txt(5, 23, (ex_mc_state() == 1u) ? 0 : 3, ex_mc_text());
+    msh_txt(5, 25, 0, "START:EXIT");
     OPT_BG_SUBMIT();
 }
 
-__attribute__((section(".text.cold"), noinline))
+__attribute__((noinline))
+static char *cat_ratio(char *p, uint32_t a, uint32_t b) {
+    p = osd_u32(p, a);
+    p = ex_str_cat(p, "//");
+    return osd_u32(p, b);
+}
+
+__attribute__((noinline))
 static void draw_native_ach_frame(void) {
-    uint32_t cnt, pts, mpts;
-    ex_ach_totals(&cnt, &pts, &mpts);
+    uint32_t cnt, pts;
+    ex_ach_totals(&cnt, &pts);
     char buf[48], *p;
 
     OPT_BG_BEGIN();
     MSH_FONT_BIG(8, 2, 0, "ACHIEVEMENTS");
 
-    uint32_t cur_pg = (uint32_t)(s_nach_sel / 8u) + 1u;
-    uint32_t tot_pg = (uint32_t)((port_ach_count + 7u) / 8u);
-    p = msh_cat(buf, "UNLOCKED ");
-    p = osd_u32(p, cnt); p = msh_cat(p, "//"); p = osd_u32(p, port_ach_count);
-    p = msh_cat(p, "  ");
-    p = osd_u32(p, pts); p = msh_cat(p, "//"); p = osd_u32(p, mpts);
-    p = msh_cat(p, "P  P");
-    p = osd_u32(p, cur_pg); p = msh_cat(p, "//"); osd_u32(p, tot_pg);
-    MSH_FONT_SMALL(3, 5, 0, buf);
+    p = ex_str_cat(buf, "UNLOCKED ");
+    p = cat_ratio(p, cnt, port_ach_count);
+    p = ex_str_cat(p, "  ");
+    p = cat_ratio(p, pts, 375u);
+    p = ex_str_cat(p, "P  P");
+    cat_ratio(p, (uint32_t)(s_nach_sel >> 3) + 1u, 4u);
+    msh_txt(3, 5, 0, buf);
 
     for (uint8_t r = 0u; r < 8u; r++) {
         uint8_t idx = (uint8_t)(s_nach_scroll + r);
@@ -557,19 +475,20 @@ static void draw_native_ach_frame(void) {
         uint8_t unl = ex_ach_is_unlocked(idx);
         uint8_t sel = (uint8_t)(idx == s_nach_sel);
         /* Lowercase 'a' in MSH's native ASCIIC.TEX small font is the Capcom star icon */
-        MSH_FONT_SMALL(3, y, unl ? 0 : 3, "a");
-        MSH_FONT_SMALL(5, y, sel ? 2 : (unl ? 0 : 3), port_achs[idx].title);
-        p = osd_u32(buf, port_achs[idx].pts);
-        msh_cat(p, "P");
-        MSH_FONT_SMALL(35, y, unl ? 0 : 3, buf);
+        msh_txt(3, y, unl ? 0 : 3, "a");
+        ex_ach_unpack(buf, idx, 0u);
+        msh_txt(5, y, sel ? 2 : (unl ? 0 : 3), buf);
+        p = osd_u32(buf, ex_ach_pts(idx));
+        p[0] = 'P'; p[1] = 0;
+        msh_txt(35, y, unl ? 0 : 3, buf);
     }
 
-    if (s_nach_sel < port_ach_count) {
-        uint8_t unl = ex_ach_is_unlocked(s_nach_sel);
-        MSH_FONT_SMALL(3, 24, 0, port_achs[s_nach_sel].desc);
-        MSH_FONT_SMALL(35, 24, unl ? 0 : 3, unl ? "CLEAR" : "LOCK ");
-    }
-    MSH_FONT_SMALL(3, 26, 0, "U//D:MOVE  L//R:PAGE  START:EXIT");
+    uint8_t unl = ex_ach_is_unlocked(s_nach_sel);
+    ex_ach_unpack(buf, s_nach_sel, 1u);
+    msh_txt(3, 23, 0, buf);
+    msh_txt(35, 23, unl ? 0 : 3, unl ? "CLEAR" : "LOCK ");
+    msh_txt(3, 25, (ex_mc_state() == 1u) ? 0 : 3, ex_mc_text());
+    msh_txt(3, 27, 0, "U//D:MOVE  L//R:PAGE  START:EXIT");
     OPT_BG_SUBMIT();
 }
 
@@ -589,102 +508,53 @@ static uint16_t native_read_edges(void) {
     return nw;
 }
 
-static void msh_native_return_main(int16_t cur) {
-    MSH_SFX(100);
-    s_native_mode = 0u;
-    *(volatile int16_t *)0x801E53E0u = cur;
-    MSH_SET_STATE(OPT_MAIN_INIT, 2);
-}
-
-static void msh_native_enter_ex(void) {
-    s_native_mode = 1u;
-    s_npad_prev = 0xFFFFu;
-    s_nrep_cnt = 0u;
-    draw_native_ex_frame();
-    draw_native_ex_frame();
-    MSH_SET_STATE(msh_native_ex_tick, 2);
-}
-
-static void msh_native_enter_ach(void) {
-    s_native_mode = 2u;
-    s_npad_prev = 0xFFFFu;
-    s_nrep_cnt = 0u;
-    draw_native_ach_frame();
-    draw_native_ach_frame();
-    MSH_SET_STATE(msh_native_ach_tick, 2);
-}
-
-static void msh_native_ex_tick(void) {
+static void msh_native_tick(void) {
     OPT_PAD_READ();
     uint16_t nw = native_read_edges();
     if (nw & (PAD_START | PAD_TRI | PAD_CIR)) {
-        msh_native_return_main(3);
+        MSH_SFX(100);
+        *(volatile int16_t *)0x801E53E0u = (s_native_mode == 2u) ? 2 : 3;
+        s_native_mode = 0u;
+        MSH_SET_STATE(OPT_MAIN_INIT, 2);
         return;
     }
-    if (nw & PAD_UP) {
-        s_nex_sel = (s_nex_sel == 0u) ? 4u : (uint8_t)(s_nex_sel - 1u);
-        MSH_SFX(98);
-    } else if (nw & PAD_DOWN) {
-        s_nex_sel = (s_nex_sel >= 4u) ? 0u : (uint8_t)(s_nex_sel + 1u);
-        MSH_SFX(98);
-    } else if (nw & (PAD_LEFT | PAD_RIGHT | PAD_CROSS)) {
-        ex_ach_toggle_opt(s_nex_sel);
-        MSH_SFX(98);
-    }
-    draw_native_ex_frame();
-}
-
-static void msh_native_ach_tick(void) {
-    OPT_PAD_READ();
-    uint16_t nw = native_read_edges();
-    if (nw & (PAD_START | PAD_TRI | PAD_CIR)) {
-        msh_native_return_main(2);
-        return;
-    }
-    if (port_ach_count > 0u) {
-        uint8_t old = s_nach_sel;
-        if (nw & PAD_UP) {
-            s_nach_sel = (s_nach_sel == 0u) ? (uint8_t)(port_ach_count - 1u) : (uint8_t)(s_nach_sel - 1u);
-        } else if (nw & PAD_DOWN) {
-            s_nach_sel = (uint8_t)((s_nach_sel + 1u) % port_ach_count);
-        } else if (nw & PAD_LEFT) {
-            s_nach_sel = (s_nach_sel >= 8u) ? (uint8_t)(s_nach_sel - 8u) : 0u;
-        } else if (nw & PAD_RIGHT) {
-            uint8_t n = (uint8_t)(s_nach_sel + 8u);
-            s_nach_sel = (n >= port_ach_count) ? (uint8_t)(port_ach_count - 1u) : n;
+    if (s_native_mode == 1u) {
+        if (nw & (PAD_UP | PAD_DOWN)) {
+            s_nex_sel = (uint8_t)((s_nex_sel + ((nw & PAD_UP) ? 4u : 1u)) % 5u);
+            MSH_SFX(98);
+        } else if (nw & (PAD_LEFT | PAD_RIGHT | PAD_CROSS)) {
+            ex_ach_toggle_opt(s_nex_sel);
+            MSH_SFX(98);
         }
-        if (s_nach_sel != old) MSH_SFX(98);
+        draw_native_ex_frame();
+    } else {
+        int s = (int)s_nach_sel;
+        if (nw & PAD_UP) s = (s == 0) ? 29 : s - 1;
+        else if (nw & PAD_DOWN) s = (s == 29) ? 0 : s + 1;
+        else if (nw & PAD_LEFT) s = (s >= 8) ? s - 8 : 0;
+        else if (nw & PAD_RIGHT) s = (s + 8 < 30) ? s + 8 : 29;
+        if (s != (int)s_nach_sel) { s_nach_sel = (uint8_t)s; MSH_SFX(98); }
         if (s_nach_sel < s_nach_scroll) s_nach_scroll = s_nach_sel;
         if (s_nach_sel >= s_nach_scroll + 8u) s_nach_scroll = (uint8_t)(s_nach_sel - 7u);
+        draw_native_ach_frame();
     }
-    draw_native_ach_frame();
 }
 
 static void msh_menu_pad_hook(void) {
-    if (ex_ach_is_open()) {
-        U16(0x801E53E8u) = 0u;
-        U16(0x801E53ECu) = 0u;
-        U16(0x801E53F0u) = 0u;
-        U16(0x801E53F4u) = 0u;
-        return;
-    }
     OPT_PAD_READ();
-    uint16_t f0 = U16(0x801E53F0u);
-    uint16_t f4 = U16(0x801E53F4u);
-    if ((f0 & 0x0100u) || (f4 & 0x0003u)) {
+    volatile uint16_t *f = (volatile uint16_t *)0x801E53F0u;
+    if ((f[0] & 0x0100u) || (f[2] & 0x0003u)) {
         int16_t cur = *(volatile int16_t *)0x801E53E0u;
         if (cur == 2 || cur == 3) {
             MSH_SFX(100);
-            U16(0x801E53F0u) = 0u;
-            U16(0x801E53F4u) = 0u;
-            if (cur == 2) {
-                s_nach_sel = 0u;
-                s_nach_scroll = 0u;
-                msh_native_enter_ach();
-            } else {
-                s_nex_sel = 0u;
-                msh_native_enter_ex();
-            }
+            f[0] = f[2] = 0u;
+            s_nach_sel = s_nach_scroll = s_nex_sel = s_nrep_cnt = 0u;
+            s_npad_prev = 0xFFFFu;
+            s_native_mode = (cur == 2) ? 2u : 1u;
+            void (*draw)(void) = (cur == 2) ? draw_native_ach_frame : draw_native_ex_frame;
+            draw();
+            draw();
+            MSH_SET_STATE(msh_native_tick, 2);
         }
     }
 }
@@ -696,33 +566,30 @@ static void patch_lui_addiu(uint32_t addr, uint32_t reg, uint32_t val) {
     U32(addr + 4) = 0x24000000u | (reg << 21) | (reg << 16) | lo;
 }
 
-__attribute__((section(".text.cold"), noinline))
+__attribute__((noinline))
 static void ovl_patch_main_menu(void) {
-    if (U32(0x801E0468u) != 0x3C04801Eu ||
-        U32(0x801E046Cu) != 0x24844CECu ||
-        U32(0x801E0534u) != 0x0C078FF2u) {
+    volatile uint32_t *op = (volatile uint32_t *)0x801E0000u;
+    if (op[0x0468u >> 2] != 0x3C04801Eu ||
+        op[0x046Cu >> 2] != 0x24844CECu ||
+        op[0x0534u >> 2] != 0x0C078FF2u) {
         return;
     }
     uint32_t t1 = (uint32_t)s_menu_tab1;
     uint32_t t2 = (uint32_t)s_menu_tab2;
-    /* Patch Mode Select init (0x801e0450) */
     patch_lui_addiu(0x801E0468u, 4u, t1);
-    U32(0x801E0474u) = 0x24050005u; /* li a1, 5 */
+    op[0x0474u >> 2] = 0x24050005u;
     patch_lui_addiu(0x801E0478u, 4u, t2);
-    U32(0x801E0480u) = 0x24050004u; /* li a1, 4 */
-    /* Patch Mode Select per-frame tick (0x801e04f4) */
-    U32(0x801E0518u) = 0x24100005u; /* li s0, 5 */
+    op[0x0480u >> 2] = 0x24050004u;
+    op[0x0518u >> 2] = 0x24100005u;
     patch_lui_addiu(0x801E051Cu, 17u, t2);
-    U32(0x801E0528u) = 0x24100004u; /* li s0, 4 */
+    op[0x0528u >> 2] = 0x24100004u;
     patch_lui_addiu(0x801E052Cu, 17u, t1);
-    U32(0x801E0534u) = JAL(msh_menu_pad_hook);
-    /* Remap cursor dispatch & return-to-menu cursor indices:
-     *   2 = ACHIEVEMENTS, 3 = EX OPTIONS, 4 = OPTION MODE (was 2), 5 = BACK UP (was 3) */
-    U32(0x801E0644u) = 0x24020004u; /* li v0, 4 (OPTION MODE) */
-    U32(0x801E064Cu) = 0x24020005u; /* li v0, 5 (BACK UP) */
-    U32(0x801E0C3Cu) = 0x24020004u; /* li v0, 4 (return from OPTION MODE) */
-    U32(0x801E1184u) = 0x24020005u; /* li v0, 5 (return from BACK UP) */
-    U32(0x801E11D0u) = 0x24020005u; /* li v0, 5 (return from BACK UP) */
+    op[0x0534u >> 2] = JAL(msh_menu_pad_hook);
+    op[0x0644u >> 2] = 0x24020004u;
+    op[0x064Cu >> 2] = 0x24020005u;
+    op[0x0C3Cu >> 2] = 0x24020004u;
+    op[0x1184u >> 2] = 0x24020005u;
+    op[0x11D0u >> 2] = 0x24020005u;
     psx_flush_cache();
 }
 
@@ -737,21 +604,15 @@ static void apply_arcade_frames(uint8_t want_arcade) {
 
     uint32_t target = want_arcade ? 1u : 2u;
     for (int slot = 0; slot < 2; slot++) {
-        uint32_t s0_va = (slot == 0) ? s0_0 : s0_1;
+        uint32_t s0_va = slot ? s0_1 : s0_0;
         uint32_t s1_va = U32(0x800790F8u + (uint32_t)slot * 4u);
-        if ((s0_va & 0xFF000003u) != 0x80000000u || (s1_va & 0xFF000003u) != 0x80000000u) continue;
-        if (s1_va <= s0_va + 32u || (s1_va - s0_va) > 0x20000u) continue;
+        if (s0_va < 0x80080000u || s1_va <= s0_va + 32u || s1_va >= 0x80200000u) continue;
         volatile uint32_t *foot = (volatile uint32_t *)(s1_va - 16u);
-        if (foot[0] != 0x31304641u) continue; /* 'AF01' */
-        if (foot[3] == target) continue;
-        uint32_t tab_off = foot[1];
-        uint32_t cnt     = foot[2];
-        if (cnt > 4096u || tab_off + cnt * 6u > (s1_va - s0_va - 16u)) continue;
-        volatile uint16_t *tab = (volatile uint16_t *)(s0_va + tab_off);
+        if (foot[0] != 0x31304641u || foot[3] == target) continue; /* 'AF01' */
+        uint32_t cnt = foot[2];
+        volatile uint16_t *tab = (volatile uint16_t *)(s0_va + foot[1]);
         for (uint32_t i = 0u; i < cnt; i++) {
-            uint16_t pos = tab[i * 3u + 0u];
-            uint16_t hw  = tab[i * 3u + (want_arcade ? 2u : 1u)];
-            *(volatile uint16_t *)(s0_va + pos) = hw;
+            *(volatile uint16_t *)(s0_va + tab[i * 3u]) = tab[i * 3u + (3u - target)];
         }
         foot[3] = target;
     }
@@ -778,20 +639,14 @@ uint8_t port_native_menu_active(void) {
     return s_native_mode;
 }
 
-static void reset_arcade_run(void) {
-    s_in_arcade_run = 0u;
-    s_no_cont       = 0u;
-    s_no_loss       = 0u;
-    s_run_gems      = 0u;
-    s_run_hypers    = 0u;
-    s_prev_stage    = 0xFFu;
-    s_prev_my_wins  = 0u;
-    s_prev_opp_wins = 0u;
-    s_prev_my_hfin  = 0u;
-    s_prev_gem_on   = 0u;
+uint8_t port_card_mode(void) {
+    if (U16(GAME_STATE_ADDR) == 0u && U32(0x801E0534u) == JAL(msh_menu_pad_hook)) {
+        return (U32(0x8007F8E4u) == 0x801E04F4u || s_native_mode != 0u) ? 2u : 0u;
+    }
+    return 1u;
 }
 
-void port_tick(uint8_t hidden_on, uint8_t inf_super_on, uint8_t ach_enabled, uint8_t arcade_frames_on) {
+void port_tick(uint8_t hidden_on, uint8_t inf_super_on, uint8_t arcade_frames_on) {
     uint16_t gstate = U16(GAME_STATE_ADDR);
     int battle_live = (gstate == 8u);
 
@@ -802,9 +657,8 @@ void port_tick(uint8_t hidden_on, uint8_t inf_super_on, uint8_t ach_enabled, uin
             s_native_mode = 0u;
         }
         /* Real MSH PS1 hidden character unlock flags (Dr. Doom + Thanos) */
-        *(volatile int16_t *)0x800B79A8u = hidden_on ? 1 : 0;
-        *(volatile int16_t *)0x800B79AAu = hidden_on ? 1 : 0;
-        *(volatile int16_t *)0x800B79ACu = hidden_on ? 1 : 0;
+        volatile int16_t *hf = (volatile int16_t *)0x800B79A8u;
+        hf[0] = hf[1] = hf[2] = hidden_on;
         patch_select_overlay(hidden_on);
     }
 
@@ -828,51 +682,52 @@ void port_tick(uint8_t hidden_on, uint8_t inf_super_on, uint8_t ach_enabled, uin
      * or while INFINITE SUPER is ON (!ach_enabled)!
      */
     int is_arcade = (U8(VS_MODE_ADDR) == 0u) && (active_players == 1u || active_players == 2u);
-    if (!ach_enabled || !is_arcade) {
-        reset_arcade_run();
+    if (inf_super_on || !is_arcade) {
+        ex_zero(&s_run, 9u);
+        s_run.prev_stage = 0xFFu;
         return;
     }
 
-    uint32_t p_idx   = (active_players == 2u) ? 1u : 0u;
-    uint32_t me      = P1_BASE + p_idx * P_STRIDE;
-    uint32_t op      = P1_BASE + (1u - p_idx) * P_STRIDE;
-    uint8_t  stage   = U8(ARC_STAGE_ADDR);
-    uint8_t  phase   = U8(ROUND_PHASE_ADDR);
-    uint16_t my_cid  = p_idx ? U16(P2_SEL_CHR_ADDR) : U16(P1_SEL_CHR_ADDR);
-    uint16_t opp_cid = p_idx ? U16(P1_SEL_CHR_ADDR) : U16(P2_SEL_CHR_ADDR);
+    uint32_t p_idx = (active_players == 2u) ? 1u : 0u;
+    uint32_t me    = P1_BASE + p_idx * P_STRIDE;
+    uint32_t op    = P1_BASE + (1u - p_idx) * P_STRIDE;
+    uint8_t  stage = U8(ARC_STAGE_ADDR);
+    uint8_t  phase = U8(ROUND_PHASE_ADDR);
 
     /* Track Arcade run start (stage 0 live fight) */
-    if (battle_live && stage == 0u && phase == 8u && !s_in_arcade_run) {
-        s_in_arcade_run = 1u;
-        s_no_cont       = 1u;
-        s_no_loss       = 1u;
-        s_run_gems      = 0u;
-        s_run_hypers    = 0u;
+    if (battle_live && stage == 0u && phase == 8u && !s_run.in_arcade_run) {
+        s_run.in_arcade_run = 1u;
+        s_run.no_cont       = 1u;
+        s_run.no_loss       = 1u;
+        s_run.run_gems      = 0u;
+        s_run.run_hypers    = 0u;
     }
 
     /* Track stage progression & Arcade Clear (even right after battle_live drops!) */
-    if (s_prev_stage != 0xFFu && stage > s_prev_stage) {
-        if (s_prev_stage == 2u && stage == 3u) ex_ach_unlock(11); /* GEM COLLECTOR (Stage 4) */
-        if ((s_prev_stage == 6u && stage == 7u) || opp_cid == 0x14u) {
+    if (s_run.prev_stage != 0xFFu && stage > s_run.prev_stage) {
+        uint16_t my_cid  = p_idx ? U16(P2_SEL_CHR_ADDR) : U16(P1_SEL_CHR_ADDR);
+        uint16_t opp_cid = p_idx ? U16(P1_SEL_CHR_ADDR) : U16(P2_SEL_CHR_ADDR);
+        if (s_run.prev_stage == 2u && stage == 3u) ex_ach_unlock(11); /* GEM COLLECTOR (Stage 4) */
+        if ((s_run.prev_stage == 6u && stage == 7u) || opp_cid == 0x14u) {
             ex_ach_unlock(12); /* FALL OF LATVERIA (Defeat Dr. Doom) */
         }
-        if (s_prev_stage == 7u && stage == 8u && U8(ARC_CLEAR_ADDR) == 0xFFu) {
+        if (s_run.prev_stage == 7u && stage == 8u && U8(ARC_CLEAR_ADDR) == 0xFFu) {
             ex_ach_unlock(13); /* GAUNTLET SHATTERED (Defeat Thanos) */
-            if (s_no_cont) ex_ach_unlock(14); /* FLAWLESS VICTORY (No Continues) */
-            if (s_no_loss) ex_ach_unlock(15); /* TRUE AVENGER (No Losses, 50P!) */
+            if (s_run.no_cont) ex_ach_unlock(14); /* FLAWLESS VICTORY (No Continues) */
+            if (s_run.no_loss) ex_ach_unlock(15); /* TRUE AVENGER (No Losses, 50P!) */
             if (my_cid <= 0x16u && (my_cid & 1u) == 0u) {
                 ex_ach_unlock((uint8_t)(16u + (my_cid >> 1))); /* All 12 Character Clears! */
             }
-            s_in_arcade_run = 0u;
+            s_run.in_arcade_run = 0u;
         }
     }
-    s_prev_stage = stage;
+    s_run.prev_stage = stage;
 
     if (!battle_live) {
-        s_prev_my_wins  = 0u;
-        s_prev_opp_wins = 0u;
-        s_prev_my_hfin  = 0u;
-        s_prev_gem_on   = 0u;
+        s_run.prev_my_wins  = 0u;
+        s_run.prev_opp_wins = 0u;
+        s_run.prev_my_hfin  = 0u;
+        s_run.prev_gem_on   = 0u;
         return;
     }
 
@@ -885,34 +740,34 @@ void port_tick(uint8_t hidden_on, uint8_t inf_super_on, uint8_t ach_enabled, uin
     uint8_t  my_hfin = U8(me + OFF_HFIN);
 
     /* Round win / loss / hyper finish checks (fire on round KO transition) */
-    if (my_wins > s_prev_my_wins) {
+    if (my_wins > s_run.prev_my_wins) {
         ex_ach_unlock(7); /* HEROIC VICTORY */
         if (my_hp == 144u) ex_ach_unlock(9);                /* UNTOUCHABLE HERO (Perfect 144 HP) */
         if (my_hp > 0u && my_hp < 20u) ex_ach_unlock(10);   /* CLUTCH COMEBACK (< 20 HP) */
     }
-    if (my_hfin > s_prev_my_hfin) {
+    if (my_hfin > s_run.prev_my_hfin) {
         ex_ach_unlock(8); /* INFINITY FINISHER (Hyper KO) */
-        if (s_in_arcade_run && ++s_run_hypers >= 3u) ex_ach_unlock(29); /* HYPER SHOWSTOPPER */
+        if (s_run.in_arcade_run && ++s_run.run_hypers >= 3u) ex_ach_unlock(29); /* HYPER SHOWSTOPPER */
     }
-    if (op_wins > s_prev_opp_wins) {
-        s_no_loss = 0u;
-        if (op_wins >= 2u) s_no_cont = 0u; /* Lost match -> continue required */
+    if (op_wins > s_run.prev_opp_wins) {
+        s_run.no_loss = 0u;
+        if (op_wins >= 2u) s_run.no_cont = 0u; /* Lost match -> continue required */
     }
-    s_prev_my_wins  = my_wins;
-    s_prev_opp_wins = op_wins;
-    s_prev_my_hfin  = my_hfin;
+    s_run.prev_my_wins  = my_wins;
+    s_run.prev_opp_wins = op_wins;
+    s_run.prev_my_hfin  = my_hfin;
 
     /* Live combat checks (strictly phase == 8) */
     if (phase == 8u) {
         if (U8(FIRST_ATK_ADDR) == (uint8_t)(0x80u | p_idx)) ex_ach_unlock(0); /* FIRST STRIKE */
-        if (gem_on && !s_prev_gem_on) {
+        if (gem_on && !s_run.prev_gem_on) {
             ex_ach_unlock(1); /* POWER OF INFINITY */
-            if (s_in_arcade_run && ++s_run_gems >= 3u) ex_ach_unlock(28); /* GEM MASTER */
+            if (s_run.in_arcade_run && ++s_run.run_gems >= 3u) ex_ach_unlock(28); /* GEM MASTER */
         }
         if (my_sup >= 144u) ex_ach_unlock(2); /* FULL INFINITY GAUGE */
         for (uint8_t k = 0u; k < 4u; k++) {
             if (my_cmb >= (uint8_t)((k + 1u) * 5u)) ex_ach_unlock((uint8_t)(3u + k));
         }
     }
-    s_prev_gem_on = gem_on;
+    s_run.prev_gem_on = gem_on;
 }
