@@ -325,14 +325,163 @@ def dsx_ref_decode_tile(model: np.ndarray, strm: np.ndarray, runs: np.ndarray, o
                 UL = rb[x - 1]
 
 
+@nb.njit
+def dsm_sub_ref_decode(mem, src, n, model, out):
+    """Exact bit-for-bit model of asm/msh_dsm.S v2 (handles BOTH K&0x8000 1-step xvm_sub AND canonical)."""
+    M = 0xFFFFFFFF
+    sub_off = model + (np.int64(mem[model + 8]) | (np.int64(mem[model + 9]) << 8))
+    K_raw = np.int64(mem[model + 10]) | (np.int64(mem[model + 11]) << 8)
+    use_sub = (K_raw & 0x8000) != 0
+    W = np.int64(mem[src])
+    buf = (np.int64(mem[src + 1]) << 24) | (np.int64(mem[src + 2]) << 16) | (np.int64(mem[src + 3]) << 8) | np.int64(mem[src + 4])
+    src0 = src
+    src += 5
+    c = 16
+    P = 255
+    ph = 15 << 8
+    o = 0
+    while o < n:
+        U = np.int64(out[o - W]) if o >= W else 255
+        t = np.int64(mem[model + 76 + (ph | U)])
+        a = model + 4172 + (t << 7) + ((buf >> 25) & 0x7E)
+        e = np.int64(mem[a]) | (np.int64(mem[a + 1]) << 8)
+        if (e & 0xC000) == 0xC000:
+            if use_sub:
+                sh = ((e >> 11) & 7) + 24
+                idx = ((buf << 6) & M) >> sh
+                j = (e & 0x7FF) << 2
+                sa = sub_off + ((j + idx) << 1)
+                e = np.int64(mem[sa]) | (np.int64(mem[sa + 1]) << 8)
+            else:
+                w = buf >> 20
+                p = sub_off + (t << 5)
+                sh = 5
+                while True:
+                    lim = np.int64(mem[p]) | (np.int64(mem[p + 1]) << 8)
+                    if w < lim:
+                        break
+                    p += 4
+                    sh -= 1
+                adj = np.int64(mem[p + 2]) | (np.int64(mem[p + 3]) << 8)
+                if adj & 0x8000:
+                    adj -= 0x10000
+                sa = model + adj + ((w >> sh) << 1)
+                e = np.int64(mem[sa]) | (np.int64(mem[sa + 1]) << 8)
+        l = e & 15
+        buf = (buf << l) & M
+        c -= l
+        if e & 0x8000:
+            if e & 0x1000:
+                P = buf >> 24
+                buf = (buf << 8) & M
+                c -= 8
+                out[o] = P
+                o += 1
+            else:
+                ra = model + 12 + ((e >> 3) & 0x3E)
+                r = np.int64(mem[ra]) | (np.int64(mem[ra + 1]) << 8)
+                if e & 0x2000:
+                    for _k in range(r):
+                        out[o] = P
+                        o += 1
+                else:
+                    for _k in range(r):
+                        out[o] = out[o - W] if o >= W else 255
+                        o += 1
+                    P = np.int64(out[o - 1])
+        else:
+            P = (e >> 4) & 255
+            out[o] = P
+            o += 1
+        ph = (P >> 4) << 8
+        if c < 0:
+            v = (np.int64(mem[src]) << 8) | np.int64(mem[src + 1])
+            buf = (buf | (v << (-c))) & M
+            src += 2
+            c += 16
+    return src - src0
+
+
+def _dsm_sym_entry(sym: int, length: int) -> int:
+    """Encode 16-bit DSM1 LUT/subtable entry for symbol `sym` of bit length `length`."""
+    if sym < 256:
+        return (sym << 4) | length
+    nr = len(DSM.R)
+    if sym < 256 + nr:
+        return 0x8000 | ((sym - 256) << 4) | length
+    if sym < 256 + 2 * nr:
+        return 0xA000 | ((sym - 256 - nr) << 4) | length
+    return 0x9000 | length  # ESC
+
+
 def build_dsm1_streams(u_tiles: list[bytes], K: int = DSM_K, passes: int = DSM_PASSES):
-    """Train a DSM1 (K=48) model and encode all unique 128-byte tiles.
+    """Train a DSM1 (K=48) model with frequency-sorted Top-7 Scratchpad LUTs + 1-step xvm_sub subtables.
     Returns (model_bytes_4b_aligned, u_streams) where each stream is [u8 len][dsm_bits] or [0][fast_rd].
-    Matches our locked-60-FPS asm/msh_dsm.S (DSM1 + alignment-safe msh_fast_rd)!
+    Matches asm/msh_dsm.S v2 (Scratchpad Top-7 LUTs + 1-step subtable mlong + fast_rd v2)!
     """
     data = [XM.tile_ctx(t, 8) + (8,) for t in u_tiles]
-    model_raw, tmap, lens, codes, choices, _hist = DSM.build_model(data, K=K, passes=passes)
-    model = bytearray(model_raw)
+    _model_raw, tmap, lens, _codes, choices, hist = DSM.build_model(data, K=K, passes=passes)
+
+    # 1. Sort K tables by descending symbol frequency so Tables 0..6 (896 B) are the 7 hottest
+    #    tables served from 1-cycle PS1 Scratchpad RAM (0x1f800000..0x1f80037f)!
+    k_act = int(lens.shape[0])
+    th = np.zeros((k_act, DSM.NS), np.int64)
+    np.add.at(th, tmap, hist)
+    order = np.argsort(-th.sum(axis=1))
+    inv = np.empty(k_act, np.int32)
+    inv[order] = np.arange(k_act, dtype=np.int32)
+    tmap = inv[tmap]
+    lens = lens[order]
+    model_raw, codes = XM.make_model(tmap, lens)
+
+    # 2. Replace canonical fallback records/lists with 4-entry-aligned 1-step xvm_sub subtables!
+    sub_off = 4172 + k_act * 128
+    model = bytearray(model_raw[:sub_off])
+    struct.pack_into("<I", model, 0, DSM.MAGIC)
+    subs: list[int] = []
+    use_sub = True
+    for t in range(k_act):
+        # Group long codes (len 7..12) by their 6-bit prefix p
+        by_pref: dict[int, list[tuple[int, int, int]]] = {}
+        row_l = lens[t]
+        row_c = codes[t]
+        for sym in range(DSM.NS):
+            l = int(row_l[sym])
+            if l > 6:
+                c = int(row_c[sym])
+                p = c >> (l - 6)
+                by_pref.setdefault(p, []).append((sym, l, c))
+        for p, items in by_pref.items():
+            max_l = max(it[1] for it in items)
+            b = max_l - 6  # 1..6 -> (8 - b) in 2..7
+            while len(subs) & 3:
+                subs.append(0)
+            j = len(subs)
+            if (j >> 2) >= 0x800:
+                use_sub = False
+                break
+            span = 1 << b
+            subs.extend([0] * span)
+            for sym, l, c in items:
+                ent = _dsm_sym_entry(sym, l)
+                sub_c = c & ((1 << (l - 6)) - 1)
+                rep = 1 << (max_l - l)
+                base = j + (sub_c << (max_l - l))
+                for r in range(rep):
+                    subs[base + r] = ent
+            lut_val = 0xC000 | ((8 - b) << 11) | (j >> 2)
+            struct.pack_into("<H", model, 4172 + (t << 7) + (p << 1), lut_val)
+        if not use_sub:
+            break
+
+    if use_sub:
+        struct.pack_into("<HH", model, 8, sub_off, k_act | 0x8000)
+        if subs:
+            model += struct.pack(f"<{len(subs)}H", *subs)
+    else:
+        model = bytearray(model_raw)
+        struct.pack_into("<I", model, 0, DSM.MAGIC)
+
     if len(model) & 3:
         model += bytes(4 - (len(model) & 3))
 
@@ -349,7 +498,7 @@ def build_dsm1_streams(u_tiles: list[bytes], K: int = DSM_K, passes: int = DSM_P
 
 
 def verify_all_tile_streams(model_bytes: bytes, u_tiles: list[bytes], u_streams: list[bytes], label: str) -> None:
-    """Verify EVERY unique tile stream (both DSM1 and msh_fast_rd) decodes bit-for-bit identical."""
+    """Verify EVERY unique tile stream (both DSM1 subtable/canonical and msh_fast_rd) decodes bit-for-bit identical."""
     buf = bytearray(model_bytes)
     offs = []
     for strm in u_streams:
@@ -364,7 +513,7 @@ def verify_all_tile_streams(model_bytes: bytes, u_tiles: list[bytes], u_streams:
         else:
             slen = strm[0]
             assert len(strm) == 1 + slen
-            DSM.ref_decode(mem, off + 1, 128, 0, ver_out)
+            dsm_sub_ref_decode(mem, off + 1, 128, 0, ver_out)
             assert ver_out.tobytes() == tile, f"{label} DSM1 tile {i} round-trip mismatch!"
 
 
@@ -961,9 +1110,12 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray) -> tuple[by
         uniq_sps, new_tiles, u_tiles, u_idx, u_freq, model_bytes, u_streams, n_fast_tiles,
     ) = res
 
-    # 6. Compute combat-tier heat for EVERY unique tile (Idle/Walk/Crouch=100, Jumps/Normals=25, Specials=8, Misc=1)
-    #    and spend slack on msh_fast_rd in strict value-per-byte order (highest combat_heat / extra_bytes first)!
-    TIER_W = (100, 25, 8, 1)
+    # 6. Compute Decode-Ahead-aware spike heat for EVERY unique tile:
+    #    - kf_idx == 0 (unpredictable player button-press / hitstun entry) gets 3x weight because
+    #      VSync Decode-Ahead handles predictable kf > 0 transitions during idle slack!
+    #    - Heavy frames (>= 34 tiles) get super-quadratic spike scaling ((nt_frame / 34)^2.5) to crush
+    #      single-frame decode spikes (45..112 tiles) while still keeping core combat frames hot.
+    TIER_W = (70, 50, 30, 2)
     aoff_to_weight: dict[int, int] = {}
     for gi_i, _ai_i, _ptr_pos, aoff_i in grp_entries:
         w = TIER_W[group_tier(gi_i)]
@@ -973,13 +1125,13 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray) -> tuple[by
     entry_ntiles = [len(et) for et in entries]
     s1_bytes = bytes(s1)
     hw_to_eids: dict[int, list[int]] = {}
-    tile_heat = [0] * len(u_tiles)
+    tile_heat = [0.0] * len(u_tiles)
     for aoff_i, a_i in anims.items():
         w = aoff_to_weight.get(aoff_i, 1)
         hws = target_hws.get(aoff_i)
         if hws is None:
             hws = [kf[1] for kf in a_i["kfs"]]
-        for hw in hws:
+        for kf_idx, hw in enumerate(hws):
             if hw == 0:
                 continue
             eids = hw_to_eids.get(hw)
@@ -987,12 +1139,17 @@ def restore_character(ci: int, blob: bytes, D: bytes, T: np.ndarray) -> tuple[by
                 parsed = try_parse_s1_desc(s1_bytes, hw * 2, len(entries), entry_ntiles)
                 eids = [pt[2] for pt in parsed[2]] if parsed is not None else []
                 hw_to_eids[hw] = eids
+            nt_frame = sum(entry_ntiles[eid] for eid in eids)
+            unpred_mul = 3.0 if kf_idx == 0 else 1.0
+            spike_mul = max(1.0, (nt_frame / 34.0) ** 2.5)
+            w_eff = w * unpred_mul * spike_mul
             for eid in eids:
                 for tb in entries[eid]:
-                    tile_heat[u_idx[tb]] += w
+                    tile_heat[u_idx[tb]] += w_eff
     for i in range(len(u_tiles)):
-        if tile_heat[i] == 0:
-            tile_heat[i] = u_freq[i]
+        if tile_heat[i] == 0.0:
+            # Unreferenced in sec[0] -> buf0 VFX / demons / projectiles! Give strong combat weight.
+            tile_heat[i] = 35.0 * u_freq[i]
 
     budget = max(0, max_allowed - cdx_sz)
     if budget > 0:
@@ -1068,7 +1225,7 @@ def main():
     exe_only = "--exe-only" in sys.argv
     no_audio = "--no-audio" in sys.argv
     no_cache = "--no-cache" in sys.argv
-    main_code, stk_code = assemble_msh_dsm()
+    eng = assemble_msh_dsm()
 
     d = Disc(DISC_BIN)
     fmap = {full: (lba, sz) for full, lba, sz, fl in d.walk() if not (fl & 2)}
@@ -1083,9 +1240,9 @@ def main():
     if not exe_only:
         cdx_cache_dir = paths.WORK / "cdx_cache"
         cdx_cache_dir.mkdir(parents=True, exist_ok=True)
-        cdx_meta_p = cdx_cache_dir / "cdx_cache_v1.json"
+        cdx_meta_p = cdx_cache_dir / "cdx_cache_v4.json"
         h_cdx = hashlib.sha1(
-            f"v1:{CDX_SLOT_MAX}:{SEC1_MAX_BYTES}:{MAX_FRAME_TILES}:{DSM_K}:{DSM_PASSES}:{FAST_RD_RESERVE}".encode()
+            f"v4_sub_da_blend:{CDX_SLOT_MAX}:{SEC1_MAX_BYTES}:{MAX_FRAME_TILES}:{DSM_K}:{DSM_PASSES}:{FAST_RD_RESERVE}".encode()
         )
         stock_blobs = {}
         for ci in range(12):
@@ -1173,9 +1330,28 @@ def main():
     exe = bytearray(d.read(exe_lba, exe_sz))
     def va2off(va: int) -> int:
         return 0x800 + (va - T_ADDR)
-    exe[va2off(DEC_MAIN_VA) : va2off(DEC_MAIN_VA) + len(main_code)] = main_code
-    exe[va2off(DEC_STOCK_VA) : va2off(DEC_STOCK_VA) + len(stk_code)] = stk_code
-    struct.pack_into("<I", exe, va2off(DEC_BUF0_CALLER), 0x0C000000 | ((DEC_BUF0_VA & 0x0FFFFFFF) >> 2))
+    for _key, (va, blob) in eng["caves"].items():
+        exe[va2off(va) : va2off(va) + len(blob)] = blob
+
+    # Hook VSync(0) wrapper (0x80011994) -> vsync_decode_ahead (idle-slack pre-decode into buf1!)
+    ah_va = eng["syms"]["vsync_decode_ahead"]
+    old_vs, = struct.unpack_from("<I", exe, va2off(0x80011994))
+    assert old_vs == (0x0C000000 | ((0x8005976C & 0x0FFFFFFF) >> 2)), f"unexpected @ 0x80011994: 0x{old_vs:08x}"
+    struct.pack_into("<I", exe, va2off(0x80011994), 0x0C000000 | ((ah_va & 0x0FFFFFFF) >> 2))
+
+    # Retarget buf0_fn callers (0x80047130, 0x800471d4) -> buf0_fn_fast inside contiguous buf10 cave
+    b0fn_va = eng["syms"]["buf0_fn_fast"]
+    for caller in (0x80047130, 0x800471D4):
+        old_w, = struct.unpack_from("<I", exe, va2off(caller))
+        assert old_w == (0x0C000000 | ((0x80046524 & 0x0FFFFFFF) >> 2)), f"unexpected @ 0x{caller:08x}: 0x{old_w:08x}"
+        struct.pack_into("<I", exe, va2off(caller), 0x0C000000 | ((b0fn_va & 0x0FFFFFFF) >> 2))
+
+    # Async buf1 LoadImage guard (buf1_fn_fast sets SP_B1_DMA=0x1f800000 after LoadImage)
+    b1_sync_va = eng["syms"]["buf1_entry_sync"]
+    for caller in (0x80046E20, 0x800470EC):
+        old_w, = struct.unpack_from("<I", exe, va2off(caller))
+        assert old_w == (0x0C000000 | ((0x80045EF4 & 0x0FFFFFFF) >> 2)), f"unexpected @ 0x{caller:08x}: 0x{old_w:08x}"
+        struct.pack_into("<I", exe, va2off(caller), 0x0C000000 | ((b1_sync_va & 0x0FFFFFFF) >> 2))
 
     # Patch MSH.EXE SPU RAM slot strides if CPS2 QSound audio upgrade is active
     if audio_res is not None:
@@ -1204,23 +1380,27 @@ def main():
     # live resident kernel RAM at 0x8000C000..0x8000C100 and 0x8000C800..0x8000F000, AND excluding
     # 0x8000B110..0x8000B7F0 which MSH's own boot init clears!
     msh_safe_spans = [s for s in hooks_build.PSIO_SAFE_SPANS if s[0] != 0x8000B110]
-    ex_srcs = build_ex._srcs(str(paths.EX_ACH_DIR), str(paths.ASM / "msh_port.c"), None)
+    ex_srcs = build_ex._srcs(str(paths.EX_ACH_DIR), str(paths.ASM / "msh_port.c"), None) + [
+        str(paths.ASM / "msh_b0flush.S"),
+    ]
     ex_chunks, _syms = hooks_build.compile_spanned_blob(
         [(s, "-Os") for s in ex_srcs],
         spans=msh_safe_spans,
         out_dir=str(paths.WORK),
         includes=[str(paths.EX_ACH_DIR), build_ex.C_DIR, str(paths.WORK)],
         defines=["EX_NATIVE_ACH", "EX_NATIVE_OSD"],
-        keep_syms=["ex_ach_putdispenv", "msh_font_flush_hook", "msh_cd_read_hook"],
+        keep_syms=["ex_ach_putdispenv", "msh_font_flush_hook", "msh_cd_read_hook", "msh_buf0_flush_fast", "sprites_b0_guard"],
         entry="ex_ach_putdispenv",
         name="msh_ex",
     )
-    ex_entry     = _syms["ex_ach_putdispenv"]
-    font_hook_va = _syms["msh_font_flush_hook"]
-    cd_hook_va   = _syms["msh_cd_read_hook"]
+    ex_entry      = _syms["ex_ach_putdispenv"]
+    font_hook_va  = _syms["msh_font_flush_hook"]
+    cd_hook_va    = _syms["msh_cd_read_hook"]
+    b0_flush_va   = _syms["msh_buf0_flush_fast"]
+    b0_guard_va   = _syms["sprites_b0_guard"]
     print(
         f"[ex_ach] msh_ex spanned across {len(ex_chunks)} PSIO-safe spans "
-        f"(entry=0x{ex_entry:08x} font=0x{font_hook_va:08x} cd=0x{cd_hook_va:08x})",
+        f"(entry=0x{ex_entry:08x} font=0x{font_hook_va:08x} cd=0x{cd_hook_va:08x} b0flush=0x{b0_flush_va:08x} b0guard=0x{b0_guard_va:08x})",
         flush=True,
     )
 
@@ -1356,6 +1536,13 @@ def main():
     old_cd, = struct.unpack_from("<I", exe, va2off(0x800112FC))
     assert old_cd == (0x0C000000 | ((0x80011380 & 0x0FFFFFFF) >> 2)), f"unexpected @ 0x800112FC: 0x{old_cd:08x}"
     struct.pack_into("<I", exe, va2off(0x800112FC), 0x0C000000 | ((cd_hook_va & 0x0FFFFFFF) >> 2))
+    old_b0f, = struct.unpack_from("<I", exe, va2off(0x80015A84))
+    assert old_b0f == (0x0C000000 | ((0x800477B0 & 0x0FFFFFFF) >> 2)), f"unexpected @ 0x80015A84: 0x{old_b0f:08x}"
+    struct.pack_into("<I", exe, va2off(0x80015A84), 0x0C000000 | ((b0_flush_va & 0x0FFFFFFF) >> 2))
+    for caller in (0x80017F28, 0x80027358, 0x800273E8, 0x800274D8):
+        old_w, = struct.unpack_from("<I", exe, va2off(caller))
+        assert old_w == (0x0C000000 | ((0x8001A208 & 0x0FFFFFFF) >> 2)), f"unexpected @ 0x{caller:08x}: 0x{old_w:08x}"
+        struct.pack_into("<I", exe, va2off(caller), 0x0C000000 | ((b0_guard_va & 0x0FFFFFFF) >> 2))
 
     paths.BUILD.mkdir(parents=True, exist_ok=True)
     out_bin = str(paths.OUT_BIN)

@@ -178,7 +178,7 @@ static uint8_t  s_in_arcade_run;
 #define RAM8_CD_HDR    0x80200000u
 #define RAM8_CD_BASE   0x80201000u
 #define RAM8_CD_END    0x80520000u /* 3,272,704 B (3.12 MB) CD RAM cache! */
-#define RAM8_PIN_MIN   0x80370000u /* Up to 1.69 MB pinned (SELECT/*), >= 1.43 MB dynamic LRU */
+#define RAM8_PIN_MIN   0x80370000u /* Up to 1.69 MB pinned (SELECT files), >= 1.43 MB dynamic LRU */
 #define RAM8_RAW_P1    0x80520000u
 #define RAM8_RAW_P2    0x80680000u
 #define RAM8_RAW_SIZE  0x00160000u /* 1,441,792 B/fighter (max PL08=1,354,748 B); ends at 0x807E0000 (128 KB safe!) */
@@ -309,7 +309,7 @@ uint32_t msh_cd_read_hook(void *dst) {
     uint32_t got = ((uint32_t (*)(void *))ORIG_CD_READ)(dst);
     if (got == nb && nb <= (RAM8_CD_END - RAM8_CD_BASE)) {
         uint32_t lba150 = ram8_msf_to_lba150(msf);
-        /* Pin hot Character Select & Mode Select files (SELECT/*: LBA 2470..3300 -> +150 = 2620..3450) */
+        /* Pin hot Character Select & Mode Select files (SELECT dir: LBA 2470..3300 -> +150 = 2620..3450) */
         uint32_t want_pin = (lba150 >= 2620u && lba150 <= 3450u && h->pin_lo >= RAM8_PIN_MIN + nb) ? 1u : 0u;
         while (h->cnt >= RAM8_CD_MAX || h->dyn_hi + nb > h->pin_lo) {
             if (!ram8_evict_lru(h)) return got;

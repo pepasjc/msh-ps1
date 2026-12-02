@@ -38,6 +38,16 @@ DEC_MAIN_VA = 0x800451EC
 DEC_MAIN_MAX = 0x800454E4 - DEC_MAIN_VA  # 760 B
 DEC_BUF0_VA = 0x800451FC
 DEC_BUF0_CALLER = 0x800468C4
+QB1_HEAD_VA = 0x800454E4
+QB1_HEAD_MAX = 24
+QB1_VA = 0x80045AC8
+QB1_MAX = 0x80045C74 - QB1_VA  # 428 B
+QB0_VA = 0x80045CB0
+QB0_MAX = 0x80045EF4 - QB0_VA  # 580 B
+BUF10_VA = 0x80045EF4
+BUF10_MAX = 0x80046C40 - BUF10_VA  # 3404 B (contiguous buf1_fn + buf0_fn + vsync_decode_ahead!)
+B0GUARD_VA = 0x800477B0
+B0GUARD_MAX = 0x80047860 - B0GUARD_VA  # 176 B
 DEC_STOCK_VA = 0x8004788C
 DEC_STOCK_MAX = 0x80047B0C - DEC_STOCK_VA  # 640 B
 
@@ -265,36 +275,66 @@ def rebuild_cdx(blob: bytes, repl: dict[int, bytes]) -> bytes:
     return bytes(hdr) + bytes(body)
 
 
-def assemble_msh_dsm() -> tuple[bytes, bytes]:
+def assemble_msh_dsm() -> dict:
     mips = config.mips_prefix()
-    gcc, ld, objcopy = mips + "gcc", mips + "ld", mips + "objcopy"
+    gcc, ld, objcopy, nm = mips + "gcc", mips + "ld", mips + "objcopy", mips + "nm"
     paths.WORK.mkdir(parents=True, exist_ok=True)
-    src = str(paths.ASM / "msh_dsm.S")
-    obj = str(paths.WORK / "msh_dsm.o")
-    ld_s = str(paths.WORK / "msh_dsm.ld")
-    elf = str(paths.WORK / "msh_dsm.elf")
-    b_main = str(paths.WORK / "msh_dsm_main.bin")
-    b_stk = str(paths.WORK / "msh_dsm_stock.bin")
+    src_dsm = str(paths.ASM / "msh_dsm.S")
+    src_spd = str(paths.ASM / "msh_speed.S")
+    src_b1  = str(paths.ASM / "msh_buf1.S")
+    src_b0  = str(paths.ASM / "msh_buf0_ahead.S")
+    obj_dsm = str(paths.WORK / "msh_dsm.o")
+    obj_spd = str(paths.WORK / "msh_speed.o")
+    obj_b1  = str(paths.WORK / "msh_buf1.o")
+    obj_b0  = str(paths.WORK / "msh_buf0_ahead.o")
+    ld_s = str(paths.WORK / "msh_engine.ld")
+    elf = str(paths.WORK / "msh_engine.elf")
     open(ld_s, "w").write(f"""
 SECTIONS {{
-  .text.main 0x{DEC_MAIN_VA:08x} : {{ *(.text.main) }}
-  .text.stock 0x{DEC_STOCK_VA:08x} : {{ *(.text.stock) }}
+  .text.main     0x{DEC_MAIN_VA:08x} : {{ *(.text.main) }}
+  .text.qb1_head 0x{QB1_HEAD_VA:08x} : {{ *(.text.qb1_head) }}
+  .text.qb1      0x{QB1_VA:08x}      : {{ *(.text.qb1) }}
+  .text.qb0      0x{QB0_VA:08x}      : {{ *(.text.qb0) *(.text.extra) }}
+  .text.buf10    0x{BUF10_VA:08x}    : {{ *(.text.buf1) *(.text.buf0) }}
+  .text.b0guard  0x{B0GUARD_VA:08x}  : {{ *(.text.b0guard) }}
+  .text.stock    0x{DEC_STOCK_VA:08x}: {{ *(.text.stock) *(.text.b1sync) }}
 }}
 """)
-    subprocess.run([gcc, "-c", "-march=r3000", "-EL", "-G0", src, "-o", obj], check=True)
-    subprocess.run([ld, "-T", ld_s, obj, "-o", elf], check=True)
-    subprocess.run([objcopy, "-O", "binary", "-j", ".text.main", elf, b_main], check=True)
-    subprocess.run([objcopy, "-O", "binary", "-j", ".text.stock", elf, b_stk], check=True)
-    main_code = open(b_main, "rb").read()
-    stk_code = open(b_stk, "rb").read()
-    print(f"[asm] msh_dsm_main: {len(main_code)} B (max {DEC_MAIN_MAX} B) | msh_dsm_stock: {len(stk_code)} B (max {DEC_STOCK_MAX} B)")
-    assert len(main_code) <= DEC_MAIN_MAX, f"main_code too large: {len(main_code)} > {DEC_MAIN_MAX}"
-    assert len(stk_code) <= DEC_STOCK_MAX, f"stk_code too large: {len(stk_code)} > {DEC_STOCK_MAX}"
-    return main_code, stk_code
+    subprocess.run([gcc, "-c", "-march=r3000", "-EL", "-G0", src_dsm, "-o", obj_dsm], check=True)
+    subprocess.run([gcc, "-c", "-march=r3000", "-EL", "-G0", src_spd, "-o", obj_spd], check=True)
+    subprocess.run([gcc, "-c", "-march=r3000", "-EL", "-G0", src_b1,  "-o", obj_b1],  check=True)
+    subprocess.run([gcc, "-c", "-march=r3000", "-EL", "-G0", src_b0,  "-o", obj_b0],  check=True)
+    subprocess.run([ld, "-T", ld_s, obj_dsm, obj_spd, obj_b1, obj_b0, "-o", elf], check=True)
+
+    specs = [
+        ("main",     ".text.main",     DEC_MAIN_VA,  DEC_MAIN_MAX),
+        ("qb1_head", ".text.qb1_head", QB1_HEAD_VA,  QB1_HEAD_MAX),
+        ("qb1",      ".text.qb1",      QB1_VA,       QB1_MAX),
+        ("qb0",      ".text.qb0",      QB0_VA,       QB0_MAX),
+        ("buf10",    ".text.buf10",    BUF10_VA,     BUF10_MAX),
+        ("b0guard",  ".text.b0guard",  B0GUARD_VA,   B0GUARD_MAX),
+        ("stock",    ".text.stock",    DEC_STOCK_VA, DEC_STOCK_MAX),
+    ]
+    caves = {}
+    summary = []
+    for key, sec, va, lim in specs:
+        bf = str(paths.WORK / f"msh_eng_{key}.bin")
+        subprocess.run([objcopy, "-O", "binary", "-j", sec, elf, bf], check=True)
+        blob = open(bf, "rb").read()
+        assert len(blob) <= lim, f"{sec} too large: {len(blob)} > {lim}"
+        caves[key] = (va, blob)
+        summary.append(f"{key}={len(blob)}/{lim}B")
+    syms = {}
+    for line in subprocess.check_output([nm, elf], text=True).splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            syms[parts[2]] = int(parts[0], 16)
+    print("[asm] " + " | ".join(summary))
+    return {"caves": caves, "syms": syms}
 
 
 def main():
-    main_code, stk_code = assemble_msh_dsm()
+    eng = assemble_msh_dsm()
     d = Disc(DISC_BIN)
     fmap = {full: (lba, sz) for full, lba, sz, fl in d.walk() if not (fl & 2)}
 
@@ -329,8 +369,8 @@ def main():
     def va2off(va: int) -> int:
         return 0x800 + (va - T_ADDR)
 
-    exe[va2off(DEC_MAIN_VA) : va2off(DEC_MAIN_VA) + len(main_code)] = main_code
-    exe[va2off(DEC_STOCK_VA) : va2off(DEC_STOCK_VA) + len(stk_code)] = stk_code
+    for _key, (va, blob) in eng["caves"].items():
+        exe[va2off(va) : va2off(va) + len(blob)] = blob
     old_jal, = struct.unpack_from("<I", exe, va2off(DEC_BUF0_CALLER))
     assert old_jal == (0x0C000000 | ((0x80045368 & 0x0FFFFFFF) >> 2)), f"unexpected 0x{old_jal:08x}"
     struct.pack_into("<I", exe, va2off(DEC_BUF0_CALLER), 0x0C000000 | ((DEC_BUF0_VA & 0x0FFFFFFF) >> 2))

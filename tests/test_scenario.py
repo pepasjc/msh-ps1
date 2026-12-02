@@ -92,11 +92,12 @@ def test_beetle_2mb_arcade_flow(emu, built, golden):
     emu.audio_sink = None
 
     fps = changed * 60.0 / 300.0
-    assert fps >= 55.0, f"Beetle 2 MB FPS too low: {fps:.2f}"
+    assert fps >= 57.0, f"Beetle 2 MB FPS too low: {fps:.2f}"
     rms, peak, hi_pct = _audio_stats(audio_raw)
     assert rms >= 500.0, f"Battle audio silent/too quiet: rms={rms:.1f}"
     assert peak < 32760, f"Battle audio clipping: peak={peak}"
-    assert hi_pct >= 2.5, f"Expected upgraded high-frequency clarity >= 2.5%, got {hi_pct:.2f}%"
+    # SPU ceiling is capped at 0x61000 so audio never collides with SO*OBJ.TXL / GAMESYS.TXL
+    assert hi_pct >= 2.0, f"Expected upgraded high-frequency clarity >= 2.0%, got {hi_pct:.2f}%"
 
     combat_img = emu.image()
     lo, hi = combat_img.convert("L").getextrema()

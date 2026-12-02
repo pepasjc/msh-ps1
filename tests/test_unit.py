@@ -154,3 +154,25 @@ def test_fast_xcorr_np_recovers_lag_and_sign():
     assert ncc > 0.99
     assert lag == 320
     assert sign == -1
+
+
+@pytest.mark.unit
+def test_dsm_subtable_round_trip():
+    rng = np.random.default_rng(42)
+    tiles = [bytes(128), bytes([0xAA] * 128)] + [
+        rng.integers(0, 16, size=128, dtype=np.uint8).tobytes() for _ in range(32)
+    ]
+    model_raw, streams = restore_msh.build_dsm1_streams(tiles, K=16, passes=2)
+    assert model_raw[:4] == b"DSM1"
+    k_hdr, = struct.unpack_from("<H", model_raw, 10)
+    assert (k_hdr & 0x8000) != 0 and (k_hdr & 0x7FFF) == 16
+    restore_msh.verify_all_tile_streams(model_raw, tiles, streams, "synthetic")
+
+
+@pytest.mark.unit
+def test_asm_engine_caves_fit_and_symbols():
+    eng = build_msh.assemble_msh_dsm()
+    for name in ("main", "qb1_head", "qb1", "qb0", "buf10", "b0guard", "stock"):
+        assert name in eng["caves"] and len(eng["caves"][name]) > 0
+    for sym in ("buf1_fn_fast", "buf0_fn_fast", "vsync_decode_ahead", "buf1_entry_sync", "msh_buf0_flush_keep"):
+        assert sym in eng["syms"], f"Missing ASM engine symbol: {sym}"

@@ -19,7 +19,6 @@ static uint8_t  g_opts[5];     /* 0:arcade_frames, 1:hidden, 2:infsuper, 3:popup
 static uint8_t  g_ui_mode;
 static uint8_t  g_ex_sel;
 static uint16_t g_pad_prev;
-static uint8_t  g_rep_cnt;
 
 /* Achievements unlock bitmask + popup queue */
 static uint8_t  g_ach_bits[(MAX_ACHS + 7u) / 8u];
