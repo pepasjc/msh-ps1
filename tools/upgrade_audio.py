@@ -40,10 +40,10 @@ from pepa.disc.iso import Disc
 from pepa.systems.arcade import qsound
 from pepa.systems.ps1 import spuadpcm
 
-AUDIO_CACHE_VER = "v1"
+AUDIO_CACHE_VER = "v2"
 SPU_BASE = 0x1010
-SPU_CEIL = 0x7F000            # 4 KB safety margin below 512 KB SPU RAM (0x80000)
-FIGHTER_MAX_VB = 0x23000      # 143,360 B (140 KB) per fighter slot
+SPU_CEIL = 0x61000            # MSH.EXE stores SO*OBJ.TXL @ 0x61000..0x66800 & GAMESYS.TXL @ 0x66800..0x7BA90 in SPU RAM!
+FIGHTER_MAX_VB = 0x17800      # 96,256 B (94 KB) per fighter slot -> leaves 200,688 B for SYS/SYSTEM.VB (< 0x61000!)
 MAX_TARGET_RATE = 16046.0     # Cap high-rate SFX at ~16 kHz (voices are 12,019 Hz native)
 
 
